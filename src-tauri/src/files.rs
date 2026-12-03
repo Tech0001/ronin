@@ -646,13 +646,11 @@ fn image_mime(ext: &str) -> Option<&'static str> {
     }
 }
 
-pub fn read_file_preview(
+fn resolve_with_fallbacks(
     raw_path: &str,
     cwd: Option<&str>,
     fallback_roots: &[String],
-    explicit_line: Option<usize>,
-    explicit_col: Option<usize>,
-) -> FilePreviewResult {
+) -> (PathBuf, Option<usize>, Option<usize>) {
     let (mut resolved, parsed_line, parsed_col) = resolve_file_target(raw_path, cwd);
     // If an agent launched from a separate agent folder prints a relative path from
     // a project repo, fall back cleanly to the linked project folder and loaded roots.
@@ -670,6 +668,18 @@ pub fn read_file_preview(
             }
         }
     }
+    (resolved, parsed_line, parsed_col)
+}
+
+pub fn read_file_preview(
+    raw_path: &str,
+    cwd: Option<&str>,
+    fallback_roots: &[String],
+    explicit_line: Option<usize>,
+    explicit_col: Option<usize>,
+) -> FilePreviewResult {
+    let (resolved, parsed_line, parsed_col) =
+        resolve_with_fallbacks(raw_path, cwd, fallback_roots);
     let line = explicit_line.or(parsed_line);
     let column = explicit_col.or(parsed_col);
     let display_path = resolved.to_string_lossy().into_owned();
@@ -886,41 +896,108 @@ pub fn read_file_preview(
     }
 }
 
-pub fn open_external(target: &str, cwd: Option<&str>) -> Result<(), String> {
+fn split_command_line(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+pub fn open_external(
+    target: &str,
+    cwd: Option<&str>,
+    fallback_roots: &[String],
+    external_editor: Option<&str>,
+) -> Result<(), String> {
     let trimmed = target.trim();
-    let arg = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    let arg = if is_url {
         trimmed.to_string()
     } else {
-        let (resolved, _, _) = resolve_file_target(trimmed, cwd);
+        let (resolved, _, _) = resolve_with_fallbacks(trimmed, cwd, fallback_roots);
+        if !resolved.exists() {
+            return Err(format!("File not found: {}", resolved.display()));
+        }
         resolved.to_string_lossy().into_owned()
     };
 
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(&arg);
-        c
-    };
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", &arg]);
-        c
-    };
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(&arg);
-        c
-    };
+    if !is_url {
+        if let Some(editor) = external_editor.map(str::trim).filter(|s| !s.is_empty()) {
+            let parts = split_command_line(editor);
+            if let Some((prog, extra_args)) = parts.split_first() {
+                let mut cmd = Command::new(prog);
+                cmd.args(extra_args).arg(&arg);
+                configure_subprocess(&mut cmd);
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch '{prog}': {e}"))?;
+                return Ok(());
+            }
+        }
+    }
 
-    configure_subprocess(&mut cmd);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to open externally: {e}"))?;
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        cmd.arg(&arg);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to open externally: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", &arg]);
+        configure_subprocess(&mut cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to open externally: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        // Prefer `gio open` on Linux/Wayland desktops because it reliably honors
+        // ~/.config/mimeapps.list and .desktop entries (falling back to xdg-open).
+        let mut gio = Command::new("gio");
+        gio.args(["open", &arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if gio.spawn().is_ok() {
+            return Ok(());
+        }
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to open externally: {e}"))?;
+        Ok(())
+    }
 }
 
 pub fn clipboard_read() -> Result<String, String> {
@@ -1062,6 +1139,18 @@ mod tests {
         let exact = fuzzy_score("main.rs", "src-tauri/src/main.rs").unwrap();
         let sub = fuzzy_score("main.rs", "src/components/MainPanel.tsx").unwrap_or(-9999);
         assert!(exact > sub);
+    }
+
+    #[test]
+    fn splits_external_editor_command_lines() {
+        assert_eq!(
+            split_command_line("ghostty -e nvim"),
+            vec!["ghostty", "-e", "nvim"]
+        );
+        assert_eq!(
+            split_command_line("\"/usr/bin/my editor\" --wait"),
+            vec!["/usr/bin/my editor", "--wait"]
+        );
     }
 
     #[test]

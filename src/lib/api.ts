@@ -66,8 +66,8 @@ export const api = {
   gitBranches: (paths: string[]) => invoke<Record<string, string>>('fs_git_branches', { paths }),
   laneGitInfo: (lanes: { id: number; cwd: string; projectDir?: string }[]) =>
     invoke<LaneGitInfo[]>('fs_lane_git_info', { lanes }),
-  openExternal: (target: string, cwd?: string) =>
-    invoke<void>('fs_open_external', { target, cwd }),
+  openExternal: (target: string, cwd?: string, fallbackRoots?: string[]) =>
+    invoke<void>('fs_open_external', { target, cwd, fallbackRoots }),
   isDir: (path: string) => invoke<boolean>('fs_is_dir', { path }),
 
   clipboardRead: () => invoke<string>('sys_clipboard_read'),

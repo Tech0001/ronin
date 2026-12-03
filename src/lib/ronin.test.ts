@@ -4,7 +4,7 @@ import { arrangeTerminalPanels, autoFitPanels, dropTerminalPanel } from './termi
 import { terminalLinkMode, terminalLinks } from './terminalLinks';
 import { quoteTerminalPaths, shortenHome, terminalDropPaths, TERMINAL_PATHS_MIME } from './terminalFiles';
 import { terminalShortcut } from './terminalShortcuts';
-import { tokenizeCodeLine } from './highlight';
+import { renderMarkdownDocument, tokenizeCodeLine } from './highlight';
 
 function mockBuffer(rows: { text: string; wrapped?: boolean }[], cols: number): IBuffer {
   return {
@@ -176,5 +176,17 @@ describe('terminalFiles & shortcuts', () => {
     const tokens = tokenizeCodeLine('pub fn main() // hi', 'rs');
     expect(tokens.some((t) => t.type === 'keyword' && t.text === 'pub')).toBe(true);
     expect(tokens.some((t) => t.type === 'comment' && t.text === '// hi')).toBe(true);
+  });
+
+  it('renders tricky markdown lines without hanging', () => {
+    const sample = [
+      '***bold italic***',
+      '  ## Indented heading',
+      '--- not a rule',
+      '___also not a rule___',
+      '---',
+      'Regular paragraph',
+    ].join('\n');
+    expect(renderMarkdownDocument(sample, () => {})).toBeTruthy();
   });
 });

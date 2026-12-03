@@ -180,7 +180,7 @@ export function renderMarkdownDocument(
     }
 
     // Heading
-    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    const heading = /^\s*(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       const level = heading[1].length;
       const content = renderInlineMarkdown(heading[2], onOpenLink);
@@ -302,8 +302,13 @@ export function renderMarkdownDocument(
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^\s*(?:```|#{1,6}\s|>\s?|[-*+]\s+|\d+\.\s+|---+|___+|\*\*\*+)/.test(lines[i])
+      !/^\s*(?:```|#{1,6}\s|>\s?|[-*+]\s+|\d+\.\s+|(?:---+|___+|\*\*\*+)\s*$)/.test(lines[i])
     ) {
+      para.push(lines[i]);
+      i++;
+    }
+    // Guarantee forward progress on any exotic line so the parser can never loop forever.
+    if (para.length === 0 && i < lines.length) {
       para.push(lines[i]);
       i++;
     }

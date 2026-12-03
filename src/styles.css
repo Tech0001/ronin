@@ -183,17 +183,6 @@ textarea:focus-visible {
   background: var(--accent);
   opacity: 1;
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 36%, transparent);
-  animation: ronin-pulse 1.9s ease-in-out infinite;
-}
-
-@keyframes ronin-pulse {
-  0%,
-  100% {
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 26%, transparent);
-  }
-  50% {
-    box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 44%, transparent);
-  }
 }
 
 kbd {
@@ -1119,11 +1108,7 @@ kbd {
   position: relative;
   min-width: 100%;
   min-height: 100%;
-  background-image: radial-gradient(
-    color-mix(in srgb, var(--fg) 12%, transparent) 1px,
-    transparent 1px
-  );
-  background-size: 18px 18px;
+  background: var(--bg-dark);
 }
 
 .empty-state {
@@ -1179,14 +1164,12 @@ kbd {
   border: 1px solid color-mix(in srgb, var(--fg) 24%, var(--bg));
   border-radius: var(--radius-md);
   overflow: clip;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
-  transition: border-color 120ms ease;
+  contain: layout style paint;
 }
 
 .lane-card:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent),
-    0 6px 20px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 65%, transparent);
 }
 
 .lane-card.attention {
@@ -1274,6 +1257,7 @@ kbd {
   padding: 6px 5px 6px 8px;
   background: var(--bg);
   overscroll-behavior: contain;
+  contain: layout style paint;
 }
 
 .term-search-bar {
@@ -1814,8 +1798,9 @@ kbd {
 /* ==================== File Preview Modal ==================== */
 
 .preview-modal {
-  width: min(1140px, 92vw);
-  height: min(840px, 88vh);
+  position: relative;
+  width: min(1260px, 92vw);
+  height: min(880px, 88vh);
   display: flex;
   flex-direction: column;
   background: var(--bg);
@@ -1823,6 +1808,59 @@ kbd {
   border-radius: var(--radius-lg);
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
   overflow: hidden;
+}
+
+.preview-modal.maximized {
+  width: calc(100vw - 20px);
+  height: calc(100vh - 20px);
+  border-radius: var(--radius-md);
+}
+
+.preview-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  z-index: 5;
+  background: linear-gradient(
+    135deg,
+    transparent 52%,
+    color-mix(in srgb, var(--fg-muted) 75%, transparent) 53%,
+    transparent 64%
+  );
+}
+
+.preview-font-ctrl {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  padding: 1px;
+}
+
+.preview-font-ctrl .icon-btn.sm {
+  width: auto;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.preview-font-val {
+  min-height: 22px;
+  height: 22px;
+  padding: 0 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-soft);
+}
+
+.preview-actions > button.active-chip-btn {
+  background: var(--active-bg);
+  color: var(--fg-bright);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
 }
 
 .preview-header {
@@ -2065,10 +2103,14 @@ kbd {
 }
 
 .md-doc {
-  max-width: 820px;
+  max-width: 860px;
   margin: 0 auto;
-  line-height: 1.7;
+  line-height: 1.72;
   color: var(--fg);
+}
+
+.preview-markdown.wide .md-doc {
+  max-width: none;
 }
 
 .md-h {

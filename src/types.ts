@@ -53,7 +53,9 @@ export interface AppSettings {
   fontSize: number;
   fontFamily: string;
   shell: string;
+  externalEditor: string;
   selectionStyle: TerminalSelectionStyle;
+  cursorBlink: boolean;
   autoStartLanes: boolean;
   showHiddenFiles: boolean;
 }

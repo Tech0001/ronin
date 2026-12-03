@@ -410,6 +410,47 @@ export function SettingsModal({
               />
             </label>
 
+            <label className="field">
+              <span>External editor / viewer (blank uses OS default apps)</span>
+              <input
+                value={settings.externalEditor ?? ''}
+                placeholder="OS default (e.g. omawrite, code, ghostty -e nvim)"
+                onChange={(e) =>
+                  onChangeSettings({ ...settings, externalEditor: e.target.value })
+                }
+              />
+              <div className="chip-row">
+                {[
+                  { label: 'OS default', value: '' },
+                  { label: 'omawrite', value: 'omawrite' },
+                  { label: 'code', value: 'code' },
+                  { label: 'ghostty -e nvim', value: 'ghostty -e nvim' },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    className={`chip${(settings.externalEditor ?? '') === preset.value ? ' active' : ''}`}
+                    onClick={() =>
+                      onChangeSettings({ ...settings, externalEditor: preset.value })
+                    }
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </label>
+
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={Boolean(settings.cursorBlink)}
+                onChange={(e) =>
+                  onChangeSettings({ ...settings, cursorBlink: e.target.checked })
+                }
+              />
+              <span>Blinking terminal cursor (off keeps idle CPU near zero)</span>
+            </label>
+
             <label className="checkbox-row">
               <input
                 type="checkbox"

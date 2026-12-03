@@ -1,4 +1,4 @@
-use crate::agent::foreground_agent;
+use crate::agent::foreground_agents_batch;
 use crate::protocol::{
     DaemonEvent, DaemonInfo, DaemonOp, DaemonRequest, DaemonResponse, RemoteTerminal, StartTerminal,
     TerminalSnapshot, FRAME_LIMIT, PROTOCOL,
@@ -356,12 +356,15 @@ fn pty_reader_loop(
             Ok(n) => {
                 let raw = &buf[..n];
                 let decoded = decode_utf8_stream(&mut carry, raw);
-                let should_flush_now = {
+                let immediate_payload: Option<(String, Vec<mpsc::Sender<String>>)> = {
                     let mut guard = shared.lock().unwrap();
-                    let has_subscriber = guard
+                    let recipients: Vec<mpsc::Sender<String>> = guard
                         .peers
                         .values()
-                        .any(|p| p.authenticated && p.subscriptions.contains(&id));
+                        .filter(|p| p.authenticated && p.subscriptions.contains(&id))
+                        .map(|p| p.tx.clone())
+                        .collect();
+                    let has_subscriber = !recipients.is_empty();
                     let Some(session) = guard.sessions.get_mut(&id) else {
                         break;
                     };
@@ -378,11 +381,34 @@ fn pty_reader_loop(
                     session.pending.push_str(&decoded);
                     // Leading-edge flush for low-latency interactive typing echoes;
                     // bursty output within 8ms coalesces via the background ticker.
-                    session.pending.len() >= 32768
-                        || session.last_flush.elapsed() >= Duration::from_millis(8)
+                    let should_flush = session.pending.len() >= 32768
+                        || session.last_flush.elapsed() >= Duration::from_millis(8);
+                    if should_flush && !session.pending.is_empty() {
+                        session.seq += 1;
+                        session.last_flush = Instant::now();
+                        let data = std::mem::take(&mut session.pending);
+                        if has_subscriber {
+                            let event = DaemonEvent::Output {
+                                id: session.id,
+                                generation: session.generation.clone(),
+                                seq: session.seq,
+                                data,
+                            };
+                            serde_json::to_string(&event).ok().map(|mut s| {
+                                s.push('\n');
+                                (s, recipients)
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 };
-                if should_flush_now {
-                    flush_session(&shared, id);
+                if let Some((line, recipients)) = immediate_payload {
+                    for tx in recipients {
+                        send_line(&tx, line.clone());
+                    }
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -517,10 +543,12 @@ async fn handle_peer_io<R, W>(
         };
 
         let (resp, should_close, should_shutdown) = process_request(&shared, peer_id, req);
-        if let Ok(mut encoded) = serde_json::to_string(&resp) {
-            encoded.push('\n');
-            if tx.send(encoded).await.is_err() {
-                break;
+        if resp.rid != 0 {
+            if let Ok(mut encoded) = serde_json::to_string(&resp) {
+                encoded.push('\n');
+                if tx.send(encoded).await.is_err() {
+                    break;
+                }
             }
         }
         if should_shutdown {
@@ -886,13 +914,15 @@ fn spawn_background_tasks(shared: &Arc<Mutex<DaemonState>>, shutdown_tx: &mpsc::
         }
     });
 
-    // 800ms agent detection & idle shutdown ticker
+    // Agent detection & idle shutdown ticker (1.5s Linux, 2.5s macOS; skipped when no UI peer attached)
     let poll_shared = Arc::clone(shared);
     let poll_shutdown = shutdown_tx.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(800));
+        let poll_ms = if cfg!(target_os = "macos") { 2500 } else { 1500 };
+        let mut interval = tokio::time::interval(Duration::from_millis(poll_ms));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut idle_ticks = 0u32;
+        let idle_limit = (12_000 / poll_ms as u32).max(5);
         loop {
             interval.tick().await;
             let (closing, has_peers, running_pids): (bool, bool, Vec<(u32, u32)>) = {
@@ -913,7 +943,7 @@ fn spawn_background_tasks(shared: &Arc<Mutex<DaemonState>>, shutdown_tx: &mpsc::
             }
             if !has_peers && running_pids.is_empty() {
                 idle_ticks += 1;
-                if idle_ticks >= 15 {
+                if idle_ticks >= idle_limit {
                     let _ = poll_shutdown.send(()).await;
                     break;
                 }
@@ -921,17 +951,13 @@ fn spawn_background_tasks(shared: &Arc<Mutex<DaemonState>>, shutdown_tx: &mpsc::
             }
             idle_ticks = 0;
 
-            if running_pids.is_empty() {
+            if !has_peers || running_pids.is_empty() {
                 continue;
             }
-            let detected: Vec<(u32, Option<String>)> = tokio::task::spawn_blocking(move || {
-                running_pids
-                    .into_iter()
-                    .map(|(id, pid)| (id, foreground_agent(pid)))
-                    .collect()
-            })
-            .await
-            .unwrap_or_default();
+            let detected: Vec<(u32, Option<String>)> =
+                tokio::task::spawn_blocking(move || foreground_agents_batch(&running_pids))
+                    .await
+                    .unwrap_or_default();
 
             let mut changed = false;
             {

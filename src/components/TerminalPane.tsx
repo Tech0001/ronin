@@ -44,6 +44,7 @@ export const TerminalPane = React.memo(function TerminalPane({
   fontFamily,
   theme,
   selectionStyle,
+  cursorBlink,
   reconnectCounter,
   searchTrigger,
   registerOutput,
@@ -62,6 +63,7 @@ export const TerminalPane = React.memo(function TerminalPane({
   fontFamily: string;
   theme: ThemePalette;
   selectionStyle: TerminalSelectionStyle;
+  cursorBlink: boolean;
   reconnectCounter: number;
   searchTrigger: number;
   registerOutput: (id: number, handler: OutputHandler | null, expected?: OutputHandler) => void;
@@ -117,6 +119,7 @@ export const TerminalPane = React.memo(function TerminalPane({
     seq: -1,
   });
   const enqueueRef = useRef<((item: RenderItem) => void) | null>(null);
+  const flushBgRef = useRef<(() => void) | null>(null);
 
   const openSearch = () => {
     setSearchOpen(true);
@@ -211,8 +214,8 @@ export const TerminalPane = React.memo(function TerminalPane({
     const term = new Terminal({
       fontSize,
       fontFamily,
-      cursorBlink: true,
-      scrollback: 5000,
+      cursorBlink,
+      scrollback: 3000,
       allowProposedApi: true,
       minimumContrastRatio: 4.5,
       drawBoldTextInBrightColors: true,
@@ -250,10 +253,12 @@ export const TerminalPane = React.memo(function TerminalPane({
     let quietUntil = 0;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
     let unfocusedVisibleChars = 0;
+    let attentionSent = false;
 
     const resetAttentionQuiet = (ms = 2000) => {
       quietUntil = Math.max(quietUntil, Date.now() + ms);
       unfocusedVisibleChars = 0;
+      attentionSent = false;
       if (settleTimer) {
         clearTimeout(settleTimer);
         settleTimer = null;
@@ -266,6 +271,28 @@ export const TerminalPane = React.memo(function TerminalPane({
       }
     });
 
+    // Microtask-coalesce synchronous input bursts into a single IPC write (0ms added delay).
+    let pendingInput = '';
+    let inputScheduled = false;
+    const flushInput = () => {
+      inputScheduled = false;
+      if (!pendingInput || !liveRef.current) {
+        pendingInput = '';
+        return;
+      }
+      const chunk = pendingInput;
+      pendingInput = '';
+      void api.terminalWrite(lane.processId, chunk).catch(() => {});
+    };
+    const sendInput = (data: string) => {
+      if (!liveRef.current || !data) return;
+      pendingInput += data;
+      if (!inputScheduled) {
+        inputScheduled = true;
+        queueMicrotask(flushInput);
+      }
+    };
+
     term.attachCustomKeyEventHandler((event) => {
       const action = terminalShortcut(event, /Mac/.test(navigator.platform));
       if (!action) return true;
@@ -274,12 +301,12 @@ export const TerminalPane = React.memo(function TerminalPane({
       event.preventDefault();
       event.stopPropagation();
       if (event.type === 'keydown') {
-        if (action === 'interrupt' && liveRef.current) {
-          void api.terminalWrite(lane.processId, '\x03').catch(() => {});
-        } else if (action === 'shiftEnter' && liveRef.current) {
-          void api.terminalWrite(lane.processId, SHIFT_ENTER_SEQUENCE).catch(() => {});
-        } else if (action === 'escape' && liveRef.current) {
-          void api.terminalWrite(lane.processId, ESCAPE_SEQUENCE).catch(() => {});
+        if (action === 'interrupt') {
+          sendInput('\x03');
+        } else if (action === 'shiftEnter') {
+          sendInput(SHIFT_ENTER_SEQUENCE);
+        } else if (action === 'escape') {
+          sendInput(ESCAPE_SEQUENCE);
         } else if (action === 'copy') {
           requestCopy();
         } else if (action === 'paste') {
@@ -298,9 +325,7 @@ export const TerminalPane = React.memo(function TerminalPane({
     });
 
     const inputSub = term.onData((data) => {
-      if (liveRef.current) {
-        void api.terminalWrite(lane.processId, data).catch(() => {});
-      }
+      sendInput(data);
     });
     const resizeSub = term.onResize(({ cols, rows }) => {
       // Resizing causes shells and TUIs to redraw their prompt/status lines; ignore those redraws for Ready badges.
@@ -332,51 +357,118 @@ export const TerminalPane = React.memo(function TerminalPane({
     });
 
     const queue: RenderItem[] = [];
-    let rendering = false;
+    let replaying = false;
     let disposed = false;
     let outputTail = '';
+    let bgBuffer = '';
+    let bgTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const writeLive = (data: string) => {
+      if (term.hasSelection()) {
+        const clearedScreen = /\x1b\[(?:[023]?J|\?1049[hl])/.test(outputTail + data);
+        outputTail = data.slice(-12);
+        term.write(data, () => {
+          if (disposed) return;
+          if (clearedScreen || (term.hasSelection() && !term.getSelection().trim())) {
+            term.clearSelection();
+          }
+        });
+      } else {
+        outputTail = data.slice(-12);
+        // Fast path: feed directly into xterm's internal FIFO buffer with zero callback overhead.
+        term.write(data);
+      }
+    };
+
+    const flushBackgroundOutput = () => {
+      if (bgTimer) {
+        clearTimeout(bgTimer);
+        bgTimer = null;
+      }
+      if (!bgBuffer || disposed) {
+        bgBuffer = '';
+        return;
+      }
+      const chunk = bgBuffer;
+      bgBuffer = '';
+      if (!replaying && !queue.length) {
+        writeLive(chunk);
+      } else {
+        queue.push({ type: 'output', data: chunk });
+        pump();
+      }
+    };
+    flushBgRef.current = flushBackgroundOutput;
 
     const pump = () => {
-      if (rendering || disposed || !queue.length) return;
-      rendering = true;
-      const first = queue.shift()!;
-      let data = first.data;
-      if (first.type === 'replay') {
-        term.clearSelection();
-        term.reset();
-        outputTail = '';
-        if (first.cols && first.rows) {
-          term.resize(first.cols, first.rows);
+      if (replaying || disposed || !queue.length) return;
+      while (queue.length && !disposed) {
+        const first = queue.shift()!;
+        if (first.type === 'replay') {
+          if (bgTimer) {
+            clearTimeout(bgTimer);
+            bgTimer = null;
+          }
+          bgBuffer = '';
+          replaying = true;
+          term.clearSelection();
+          term.reset();
+          outputTail = '';
+          if (first.cols && first.rows) {
+            term.resize(first.cols, first.rows);
+          }
+          term.write(first.data, () => {
+            if (disposed) return;
+            attachedRef.current = true;
+            resetAttentionQuiet(2200);
+            fitAddon.fit();
+            if (liveRef.current) {
+              void api.terminalResize(lane.processId, term.cols, term.rows).catch(() => {});
+            }
+            replaying = false;
+            pump();
+          });
+          return;
         }
-      } else {
-        // Coalesce all pending live output chunks into a single xterm write so bursts
-        // and rapid typing never serialize one-chunk-per-animation-frame.
+        let data = first.data;
         while (queue.length && queue[0].type === 'output') {
           data += queue.shift()!.data;
         }
+        writeLive(data);
       }
-      const clearedScreen =
-        first.type === 'output' && /\x1b\[(?:[023]?J|\?1049[hl])/.test(outputTail + data);
-      if (first.type === 'output') outputTail = data.slice(-12);
-      term.write(data, () => {
-        if (disposed) return;
-        if (clearedScreen || (term.hasSelection() && !term.getSelection().trim())) {
-          term.clearSelection();
-        }
-        if (first.type === 'replay') {
-          attachedRef.current = true;
-          resetAttentionQuiet(2200);
-          fitAddon.fit();
-          if (liveRef.current) {
-            void api.terminalResize(lane.processId, term.cols, term.rows).catch(() => {});
-          }
-        }
-        rendering = false;
-        pump();
-      });
     };
 
     enqueueRef.current = (item) => {
+      if (item.type === 'output' && !replaying && !queue.length && !disposed) {
+        if (focusedRef.current) {
+          if (bgBuffer) flushBackgroundOutput();
+          writeLive(item.data);
+          return;
+        }
+        // Coalesce unfocused pane output (e.g. background agent spinners) to ~8 FPS
+        // while keeping the focused pane at 0ms latency.
+        bgBuffer += item.data;
+        if (bgBuffer.length >= 65536) {
+          flushBackgroundOutput();
+        } else if (!bgTimer) {
+          bgTimer = setTimeout(flushBackgroundOutput, 120);
+        }
+        return;
+      }
+      if (item.type === 'replay') {
+        if (bgTimer) {
+          clearTimeout(bgTimer);
+          bgTimer = null;
+        }
+        bgBuffer = '';
+      } else if (bgBuffer) {
+        queue.push({ type: 'output', data: bgBuffer });
+        bgBuffer = '';
+        if (bgTimer) {
+          clearTimeout(bgTimer);
+          bgTimer = null;
+        }
+      }
       queue.push(item);
       pump();
     };
@@ -388,24 +480,30 @@ export const TerminalPane = React.memo(function TerminalPane({
       enqueueRef.current?.({ type: 'output', data: ev.data });
 
       // Detect settled live output on unfocused panes so finished agents subtly signal readiness
-      // without triggering on initial prompts or resize redraws.
+      // without running regex work on heavy background streams after threshold/badge is already hit.
       if (attachedRef.current && !focusedRef.current && Date.now() >= quietUntil) {
-        const plain = ev.data.replace(ANSI_STRIP_RE, '').trim();
-        if (plain.length > 0) {
-          unfocusedVisibleChars += plain.length;
-          if (settleTimer) clearTimeout(settleTimer);
-          if (unfocusedVisibleChars >= 48) {
-            settleTimer = setTimeout(() => {
-              settleTimer = null;
-              if (!disposed && !focusedRef.current && unfocusedVisibleChars >= 48) {
-                unfocusedVisibleChars = 0;
-                onAttentionRef.current(lane.processId);
-              }
-            }, 1800);
+        if (attentionSent) return;
+        if (unfocusedVisibleChars < 48) {
+          const sample = ev.data.length > 512 ? ev.data.slice(0, 512) : ev.data;
+          const plain = sample.replace(ANSI_STRIP_RE, '').trim();
+          if (plain.length > 0) {
+            unfocusedVisibleChars += plain.length;
           }
+        }
+        if (unfocusedVisibleChars >= 48) {
+          if (settleTimer) clearTimeout(settleTimer);
+          settleTimer = setTimeout(() => {
+            settleTimer = null;
+            if (!disposed && !focusedRef.current && unfocusedVisibleChars >= 48) {
+              unfocusedVisibleChars = 0;
+              attentionSent = true;
+              onAttentionRef.current(lane.processId);
+            }
+          }, 1800);
         }
       } else {
         unfocusedVisibleChars = 0;
+        attentionSent = false;
         if (settleTimer) {
           clearTimeout(settleTimer);
           settleTimer = null;
@@ -441,6 +539,10 @@ export const TerminalPane = React.memo(function TerminalPane({
 
     return () => {
       disposed = true;
+      pendingInput = '';
+      bgBuffer = '';
+      if (bgTimer) clearTimeout(bgTimer);
+      flushBgRef.current = null;
       attachedRef.current = false;
       queue.length = 0;
       enqueueRef.current = null;
@@ -500,6 +602,12 @@ export const TerminalPane = React.memo(function TerminalPane({
     if (!term) return;
     term.options.theme = buildXtermTheme(theme, selectionStyle);
   }, [theme, selectionStyle]);
+
+  useEffect(() => {
+    const term = terminalRef.current;
+    if (!term) return;
+    term.options.cursorBlink = cursorBlink;
+  }, [cursorBlink]);
 
   const acceptFileDrag = (e: React.DragEvent<HTMLDivElement>) => {
     if (!hasTerminalFileData(e.dataTransfer)) return;
@@ -591,6 +699,7 @@ export const TerminalPane = React.memo(function TerminalPane({
           }}
           onFocus={() => {
             focusedRef.current = true;
+            flushBgRef.current?.();
             onFocusRef.current(lane.processId, true);
           }}
           onBlur={() => {

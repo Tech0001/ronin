@@ -114,6 +114,58 @@ pub fn foreground_agent(_shell_pid: u32) -> Option<String> {
     None
 }
 
+/// Inspect foreground process groups for multiple shells at once.
+/// On macOS this runs a single `ps` snapshot instead of spawning 2 processes per lane.
+pub fn foreground_agents_batch(shell_pids: &[(u32, u32)]) -> Vec<(u32, Option<String>)> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::collections::HashMap;
+        use std::process::Command;
+        let Ok(out) = Command::new("ps")
+            .args(["-axo", "pid=,tpgid=,args="])
+            .output()
+        else {
+            return shell_pids.iter().map(|&(id, _)| (id, None)).collect();
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut tpgid_by_pid: HashMap<u32, u32> = HashMap::new();
+        let mut args_by_pid: HashMap<u32, Vec<String>> = HashMap::new();
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(tpgid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            tpgid_by_pid.insert(pid, tpgid);
+            let argv: Vec<String> = parts.map(str::to_string).collect();
+            if !argv.is_empty() {
+                args_by_pid.insert(pid, argv);
+            }
+        }
+        return shell_pids
+            .iter()
+            .map(|&(id, spid)| {
+                let agent = tpgid_by_pid
+                    .get(&spid)
+                    .copied()
+                    .filter(|&tg| tg > 0 && tg != spid)
+                    .and_then(|tg| args_by_pid.get(&tg))
+                    .and_then(|argv| agent_from_argv(argv));
+                (id, agent)
+            })
+            .collect();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        shell_pids
+            .iter()
+            .map(|&(id, pid)| (id, foreground_agent(pid)))
+            .collect()
+    }
+}
+
 pub fn pi_copies_selection_on_select(cwd: Option<&str>) -> bool {
     let agent_dir = std::env::var_os("PI_CODING_AGENT_DIR")
         .map(PathBuf::from)

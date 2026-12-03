@@ -53,6 +53,7 @@ function readRows(buffer: IBuffer, cols: number, first: number, last: number, ha
 const looksLikePath = (text: string) =>
   /^(?:https?:\/\/|file:\/\/|~?\/|\.{1,2}\/)|^[^\s]+\/|\.[\w]+(?::\d+(?::\d+)?)?$/.test(text);
 const cellOffset = (cell: IBufferCellPosition, cols: number) => (cell.y - 1) * cols + cell.x - 1;
+const MAYBE_LINK_CHAR = /[/.~:"'`()]/;
 
 // TUIs also wrap paths themselves with CRLF and indentation. Quoted paths can
 // wrap anywhere; for bare paths require a nearly full line and an indented
@@ -65,6 +66,7 @@ function hardWrappedLinks(buffer: IBuffer, cols: number, row: number): TerminalL
     Math.min(buffer.length - 1, row + 11),
     true,
   );
+  if (!MAYBE_LINK_CHAR.test(text)) return [];
   const links: TerminalLink[] = [];
   const enclosed = /(["'`])([^"'`]*?\n[^"'`]*?)\1|\(([^()]*?\n[^()]*?)\)/gu;
   for (const match of text.matchAll(enclosed)) {
@@ -108,16 +110,29 @@ function hardWrappedLinks(buffer: IBuffer, cols: number, row: number): TerminalL
   return links;
 }
 
+function lineHasText(line: NonNullable<ReturnType<IBuffer['getLine']>>, cols: number): boolean {
+  if (typeof line.translateToString === 'function') {
+    return line.translateToString(true).trim().length > 0;
+  }
+  const len = Math.min(cols, line.length);
+  for (let x = 0; x < len; x++) {
+    if (line.getCell(x)?.getChars().trim()) return true;
+  }
+  return false;
+}
+
 export function terminalLinks(buffer: IBuffer, cols: number, row: number): TerminalLink[] {
   let first = row - 1;
   let last = row - 1;
-  if (!buffer.getLine(first)) return [];
+  const targetLine = buffer.getLine(first);
+  if (!targetLine || !lineHasText(targetLine, cols)) return [];
   while (first > 0 && buffer.getLine(first)?.isWrapped) first--;
   while (buffer.getLine(last + 1)?.isWrapped) last++;
   const { text, starts, ends } = readRows(buffer, cols, first, last);
   const pattern =
     /(["'`])([^\r\n]*?)\1|(?:https?|file):\/\/[^\s<>"'`]+|(?:~?\/[\p{L}\p{N}\p{M}_.@+-]+(?:\/[\p{L}\p{N}\p{M}_.@+-]+)*|(?:\.{1,2}\/)?(?:[\p{L}\p{N}\p{M}_.@+-]+\/)*[\p{L}\p{N}\p{M}_.@+-]+\.\w{1,12})(?::\d+(?::\d+)?|#L\d+(?:C\d+)?)?/gu;
   const links = hardWrappedLinks(buffer, cols, row);
+  if (!MAYBE_LINK_CHAR.test(text)) return links;
   for (const match of text.matchAll(pattern)) {
     const quoted = Boolean(match[1]);
     let target = quoted ? match[2] : match[0];

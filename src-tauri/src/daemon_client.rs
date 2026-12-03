@@ -2,6 +2,7 @@ use ronin_daemon::protocol::{
     DaemonEvent, DaemonInfo, DaemonMessage, DaemonOp, DaemonRequest, RemoteTerminal, StartTerminal,
     TerminalSnapshot, FRAME_LIMIT, PROTOCOL,
 };
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -254,6 +255,14 @@ async fn connect_transport(
     Ok((Box::new(r), Box::new(w)))
 }
 
+#[derive(Clone, Serialize)]
+struct OutputPayload {
+    id: u32,
+    generation: String,
+    seq: u64,
+    data: String,
+}
+
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>>;
 
 struct Connection {
@@ -391,24 +400,26 @@ impl DaemonClient {
                                     } => {
                                         let _ = app_handle.emit(
                                             "daemon:output",
-                                            serde_json::json!({
-                                                "id": id,
-                                                "generation": generation,
-                                                "seq": seq,
-                                                "data": data,
-                                            }),
+                                            OutputPayload {
+                                                id,
+                                                generation,
+                                                seq,
+                                                data,
+                                            },
                                         );
                                     }
                                 },
                                 DaemonMessage::Response(resp) => {
-                                    let waiter = pending_reader.lock().unwrap().remove(&resp.rid);
-                                    if let Some(sender) = waiter {
-                                        if let Some(err) = resp.error {
-                                            let _ = sender.send(Err(err));
-                                        } else {
-                                            let _ = sender.send(Ok(resp
-                                                .value
-                                                .unwrap_or(serde_json::Value::Null)));
+                                    if resp.rid != 0 {
+                                        let waiter = pending_reader.lock().unwrap().remove(&resp.rid);
+                                        if let Some(sender) = waiter {
+                                            if let Some(err) = resp.error {
+                                                let _ = sender.send(Err(err));
+                                            } else {
+                                                let _ = sender.send(Ok(resp
+                                                    .value
+                                                    .unwrap_or(serde_json::Value::Null)));
+                                            }
                                         }
                                     }
                                 }
@@ -559,8 +570,27 @@ impl DaemonClient {
     }
 
     pub async fn write(&self, id: u32, data: String) -> Result<(), String> {
-        let _ = self.rpc(DaemonOp::Write { id, data }).await?;
-        Ok(())
+        self.ensure_connected().await?;
+        let writer = {
+            let guard = self.conn.lock().unwrap();
+            let Some(c) = guard.as_ref() else {
+                return Err("Terminal service is disconnected.".into());
+            };
+            c.writer.clone()
+        };
+        // Fire-and-forget on the ordered socket writer (rid=0) so rapid key-repeat
+        // (Backspace / Arrows at 40Hz) never stalls behind per-keystroke RPC round-trips.
+        let req = DaemonRequest {
+            rid: 0,
+            op: DaemonOp::Write { id, data },
+        };
+        let mut encoded =
+            serde_json::to_string(&req).map_err(|e| format!("Write encode failed: {e}"))?;
+        encoded.push('\n');
+        writer
+            .send(encoded)
+            .await
+            .map_err(|_| "Terminal service disconnected.".to_string())
     }
 
     pub async fn resize(&self, id: u32, cols: u16, rows: u16) -> Result<(), String> {

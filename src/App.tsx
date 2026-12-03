@@ -66,7 +66,9 @@ const DEFAULT_WORKSPACE: WorkspaceState = {
     fontFamily:
       "'JetBrainsMono Nerd Font', 'JetBrains Mono', 'CaskaydiaMono Nerd Font', ui-monospace, monospace",
     shell: '',
+    externalEditor: '',
     selectionStyle: 'solid',
+    cursorBlink: false,
     autoStartLanes: true,
     showHiddenFiles: false,
   },
@@ -129,10 +131,38 @@ export function App() {
   const terminalFocusedRef = useRef(false);
   const outputHandlersRef = useRef<Map<number, OutputHandler>>(new Map());
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const mergeRemotes = useCallback((terminals: RemoteTerminal[]) => {
+    setRemotes((prev) => {
+      let changed = prev.size !== terminals.length;
+      const next = new Map<number, RemoteTerminal>();
+      for (const t of terminals) {
+        const cur = prev.get(t.id);
+        if (
+          cur &&
+          cur.pid === t.pid &&
+          cur.running === t.running &&
+          cur.agent === t.agent &&
+          cur.generation === t.generation &&
+          cur.cols === t.cols &&
+          cur.rows === t.rows
+        ) {
+          next.set(t.id, cur);
+        } else {
+          changed = true;
+          next.set(t.id, t);
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
       setToast((curr) => (curr === msg ? null : curr));
     }, 3400);
   }, []);
@@ -229,9 +259,7 @@ export function App() {
         const [uState, uOutput, uConn, uTheme] = await Promise.all([
           api.onDaemonState((terminals) => {
             if (disposed) return;
-            const next = new Map<number, RemoteTerminal>();
-            for (const t of terminals) next.set(t.id, t);
-            setRemotes(next);
+            mergeRemotes(terminals);
           }),
           api.onDaemonOutput((ev) => {
             outputHandlersRef.current.get(ev.id)?.(ev);
@@ -245,9 +273,7 @@ export function App() {
               void api.daemonStatus().then((s) => !disposed && setDaemon(s)).catch(() => {});
               void api.daemonList().then((list) => {
                 if (disposed) return;
-                const next = new Map<number, RemoteTerminal>();
-                for (const t of list) next.set(t.id, t);
-                setRemotes(next);
+                mergeRemotes(list);
               }).catch(() => {});
             }
           }),
@@ -301,8 +327,9 @@ export function App() {
       for (const un of unlisteners) un();
       dragCleanupRef.current?.();
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
-  }, [showToast]);
+  }, [showToast, mergeRemotes]);
 
   // Measure canvas viewport
   useEffect(() => {
@@ -328,8 +355,10 @@ export function App() {
   useEffect(() => {
     if (!booted) return;
     let cancelled = false;
+    let inFlight = false;
     const refreshGit = async () => {
-      if (document.visibilityState === 'hidden') return;
+      if (inFlight || document.visibilityState === 'hidden') return;
+      inFlight = true;
       const ws = workspaceRef.current;
       try {
         const [branches, info] = await Promise.all([
@@ -379,13 +408,22 @@ export function App() {
         });
       } catch {
         /* ignore transient git poll errors */
+      } finally {
+        inFlight = false;
       }
     };
+    const onResume = () => {
+      if (document.visibilityState === 'visible') void refreshGit();
+    };
     void refreshGit();
-    const timer = setInterval(() => void refreshGit(), 5000);
+    const timer = setInterval(() => void refreshGit(), 10000);
+    window.addEventListener('focus', onResume);
+    document.addEventListener('visibilitychange', onResume);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      window.removeEventListener('focus', onResume);
+      document.removeEventListener('visibilitychange', onResume);
     };
   }, [booted, gitDepsKey, daemon.connected]);
 
@@ -590,7 +628,7 @@ export function App() {
         ...workspaceRef.current.folders,
       ];
       if (/^https?:\/\//i.test(target) || mode === 'external') {
-        void api.openExternal(target, baseCwd).catch((err) => showToast(String(err)));
+        void api.openExternal(target, baseCwd, fallbacks).catch((err) => showToast(String(err)));
       } else {
         openFilePreview(target, baseCwd, undefined, undefined, laneId, fallbacks);
       }
@@ -1643,6 +1681,7 @@ export function App() {
                     fontFamily={workspace.settings.fontFamily}
                     theme={theme}
                     selectionStyle={workspace.settings.selectionStyle}
+                    cursorBlink={Boolean(workspace.settings.cursorBlink)}
                     reconnectCounter={reconnectCounter}
                     searchTrigger={searchTriggers[lane.processId] ?? 0}
                     registerOutput={registerOutput}
@@ -1718,7 +1757,9 @@ export function App() {
             requestAnimationFrame(() => focusLane(sourceId));
           }}
           onOpenExternal={(target, cwd) =>
-            void api.openExternal(target, cwd).catch((err) => showToast(String(err)))
+            void api
+              .openExternal(target, cwd, preview.request.fallbackRoots)
+              .catch((err) => showToast(String(err)))
           }
           onOpenRelated={(path, cwd) =>
             openFilePreview(path, cwd, undefined, undefined, preview.request.sourceLaneId)

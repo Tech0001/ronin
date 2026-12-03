@@ -382,20 +382,30 @@ export function Sidebar({
     return () => clearTimeout(timer);
   }, [tab, query, includeGlob, caseSensitive, useRegex, folders]);
 
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => resizeCleanupRef.current?.(), []);
+
   const startResize = (e: React.PointerEvent) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startX = e.clientX;
     const startWidth = width;
     const onMove = (ev: PointerEvent) => {
       const next = Math.max(210, Math.min(520, startWidth + (ev.clientX - startX)));
       onResizeWidth(next);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      window.removeEventListener('blur', cleanup);
+      resizeCleanupRef.current = null;
     };
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+    window.addEventListener('blur', cleanup);
+    resizeCleanupRef.current = cleanup;
   };
 
   return (

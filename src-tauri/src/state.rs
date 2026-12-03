@@ -66,8 +66,12 @@ pub struct AppSettings {
     pub font_family: String,
     #[serde(default)]
     pub shell: String,
+    #[serde(default)]
+    pub external_editor: String,
     #[serde(default = "default_selection_style")]
     pub selection_style: String,
+    #[serde(default)]
+    pub cursor_blink: bool,
     #[serde(default = "default_true")]
     pub auto_start_lanes: bool,
     #[serde(default)]
@@ -104,7 +108,9 @@ impl Default for AppSettings {
             font_size: default_font_size(),
             font_family: default_font_family(),
             shell: String::new(),
+            external_editor: String::new(),
             selection_style: default_selection_style(),
+            cursor_blink: false,
             auto_start_lanes: true,
             show_hidden_files: false,
         }

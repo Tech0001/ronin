@@ -86,14 +86,21 @@ async fn app_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, S
 }
 
 #[tauri::command]
-fn workspace_save(mut workspace: WorkspaceState, state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.workspace.lock().unwrap();
-    if workspace.window.is_none() {
-        workspace.window = guard.window.clone();
-    }
-    save_state(&workspace)?;
-    *guard = workspace;
-    Ok(())
+async fn workspace_save(
+    mut workspace: WorkspaceState,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let snapshot = {
+        let mut guard = state.workspace.lock().unwrap();
+        if workspace.window.is_none() {
+            workspace.window = guard.window.clone();
+        }
+        *guard = workspace.clone();
+        workspace
+    };
+    tokio::task::spawn_blocking(move || save_state(&snapshot))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -358,10 +365,26 @@ async fn fs_lane_git_info(
 }
 
 #[tauri::command]
-async fn fs_open_external(target: String, cwd: Option<String>) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || open_external(&target, cwd.as_deref()))
-        .await
-        .map_err(|e| format!("Task join error: {e}"))?
+async fn fs_open_external(
+    target: String,
+    cwd: Option<String>,
+    fallback_roots: Option<Vec<String>>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let roots = fallback_roots.unwrap_or_default();
+    let editor = state
+        .workspace
+        .lock()
+        .unwrap()
+        .settings
+        .external_editor
+        .clone();
+    tokio::task::spawn_blocking(move || {
+        let editor_opt = (!editor.trim().is_empty()).then_some(editor.as_str());
+        open_external(&target, cwd.as_deref(), &roots, editor_opt)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
 }
 
 #[tauri::command]

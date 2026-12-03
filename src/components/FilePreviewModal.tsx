@@ -6,6 +6,23 @@ import { renderMarkdownDocument, tokenizeCodeLine } from '../lib/highlight';
 import { Icon } from './Icon';
 import { ImagePreview } from './ImagePreview';
 
+function readPref<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw !== null ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writePref(key: string, value: unknown) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
 export function FilePreviewModal({
   request,
   data,
@@ -23,12 +40,24 @@ export function FilePreviewModal({
   onOpenRelated: (path: string, cwd?: string) => void;
   onSaved: (path: string, nextContent: string) => void;
 }) {
+  const modalRef = useRef<HTMLElement>(null);
   const selectedLineRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const [imageError, setImageError] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [viewMode, setViewMode] = useState<'rendered' | 'source'>('rendered');
+  const [maximized, setMaximized] = useState<boolean>(() =>
+    readPref('ronin.preview.maximized', false),
+  );
+  const [wide, setWide] = useState<boolean>(() => readPref('ronin.preview.wide', false));
+  const [fontSize, setFontSize] = useState<number | null>(() =>
+    readPref<number | null>('ronin.preview.fontSize', null),
+  );
+  const [customSize, setCustomSize] = useState<{ width: number; height: number } | null>(() =>
+    readPref<{ width: number; height: number } | null>('ronin.preview.size', null),
+  );
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
@@ -40,6 +69,80 @@ export function FilePreviewModal({
   const isRich = data?.kind === 'html' || data?.kind === 'markdown';
   const canEdit = Boolean(data?.editable && data.content !== undefined);
   const isDirty = editing && draft !== (data?.content ?? '');
+  const defaultFontSize = data?.kind === 'markdown' && viewMode === 'rendered' ? 14 : 13;
+  const activeFontSize = fontSize ?? defaultFontSize;
+
+  useEffect(() => () => resizeCleanupRef.current?.(), []);
+
+  const toggleMaximized = () => {
+    setMaximized((prev) => {
+      const next = !prev;
+      writePref('ronin.preview.maximized', next);
+      return next;
+    });
+  };
+
+  const toggleWide = () => {
+    setWide((prev) => {
+      const next = !prev;
+      writePref('ronin.preview.wide', next);
+      return next;
+    });
+  };
+
+  const stepFontSize = (delta: number) => {
+    setFontSize((prev) => {
+      const base = prev ?? defaultFontSize;
+      const next = Math.max(11, Math.min(22, base + delta));
+      const stored = next === defaultFontSize ? null : next;
+      writePref('ronin.preview.fontSize', stored);
+      return stored;
+    });
+  };
+
+  const resetFontSize = () => {
+    setFontSize(null);
+    writePref('ronin.preview.fontSize', null);
+  };
+
+  const startResize = (e: React.PointerEvent) => {
+    if (maximized || e.button !== 0 || !modalRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    resizeCleanupRef.current?.();
+    const rect = modalRef.current.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startW = rect.width;
+    const startH = rect.height;
+    let latest = { width: Math.round(startW), height: Math.round(startH) };
+
+    const onMove = (ev: PointerEvent) => {
+      // Centered flex modal expands symmetrically, so double cursor delta tracks the corner smoothly.
+      const maxW = Math.max(600, window.innerWidth - 24);
+      const maxH = Math.max(420, window.innerHeight - 24);
+      latest = {
+        width: Math.round(Math.max(560, Math.min(maxW, startW + (ev.clientX - startX) * 2))),
+        height: Math.round(Math.max(400, Math.min(maxH, startH + (ev.clientY - startY) * 2))),
+      };
+      setCustomSize(latest);
+    };
+
+    const cleanup = () => {
+      writePref('ronin.preview.size', latest);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      window.removeEventListener('blur', cleanup);
+      resizeCleanupRef.current = null;
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+    window.addEventListener('blur', cleanup);
+    resizeCleanupRef.current = cleanup;
+  };
 
   useEffect(() => {
     setImageError(false);
@@ -91,6 +194,32 @@ export function FilePreviewModal({
         }
         return;
       }
+      if (e.ctrlKey && e.altKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleMaximized();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && data?.content !== undefined) {
+        if (e.key === '=' || e.key === '+') {
+          e.preventDefault();
+          e.stopPropagation();
+          stepFontSize(1);
+          return;
+        }
+        if (e.key === '-' && !e.shiftKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          stepFontSize(-1);
+          return;
+        }
+        if (e.key === '0' && !e.shiftKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          resetFontSize();
+          return;
+        }
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && editing) {
         e.preventDefault();
         e.stopPropagation();
@@ -112,7 +241,7 @@ export function FilePreviewModal({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [findOpen, editing, draft, saving, onClose, data?.content, data?.path]);
+  }, [findOpen, editing, draft, saving, onClose, data?.content, data?.path, defaultFontSize]);
 
   const lines = useMemo(
     () => (data?.content !== undefined ? data.content.split(/\r?\n/) : []),
@@ -168,6 +297,19 @@ export function FilePreviewModal({
     }
   };
 
+  const renderedMarkdown = useMemo(() => {
+    if (data?.kind !== 'markdown' || data.content === undefined) return null;
+    return renderMarkdownDocument(data.content, handleMarkdownLink);
+  }, [data?.kind, data?.content, parentDir]);
+
+  const modalStyle =
+    !maximized && customSize
+      ? {
+          width: Math.min(customSize.width, window.innerWidth - 24),
+          height: Math.min(customSize.height, window.innerHeight - 24),
+        }
+      : undefined;
+
   return (
     <div
       className="modal-backdrop"
@@ -177,13 +319,21 @@ export function FilePreviewModal({
       }}
     >
       <section
-        className="preview-modal"
+        ref={modalRef}
+        className={`preview-modal${maximized ? ' maximized' : ''}`}
+        style={modalStyle}
         role="dialog"
         aria-modal="true"
         aria-labelledby="file-preview-title"
         onKeyDown={(e) => e.stopPropagation()}
       >
-        <header className="preview-header">
+        <header
+          className="preview-header"
+          onDoubleClick={(e) => {
+            if ((e.target as Element).closest('button')) return;
+            toggleMaximized();
+          }}
+        >
           <div className="preview-heading">
             <div className="preview-title-row">
               <Icon name="file" size={14} />
@@ -244,6 +394,45 @@ export function FilePreviewModal({
                     </button>
                   </div>
                 )}
+                {data?.kind === 'markdown' && viewMode === 'rendered' && (
+                  <button
+                    className={wide ? 'active-chip-btn' : ''}
+                    aria-pressed={wide}
+                    onClick={toggleWide}
+                    title={wide ? 'Switch to comfortable reading width' : 'Expand Markdown to full width'}
+                  >
+                    {wide ? 'Prose width' : 'Full width'}
+                  </button>
+                )}
+                {data?.content !== undefined && data.kind !== 'html' && (
+                  <div className="preview-font-ctrl" role="group" aria-label="Text size">
+                    <button
+                      className="icon-btn sm"
+                      title="Smaller text (Ctrl+-)"
+                      aria-label="Decrease preview text size"
+                      disabled={activeFontSize <= 11}
+                      onClick={() => stepFontSize(-1)}
+                    >
+                      A−
+                    </button>
+                    <button
+                      className="preview-font-val"
+                      title="Reset text size (Ctrl+0)"
+                      onClick={resetFontSize}
+                    >
+                      {activeFontSize}px
+                    </button>
+                    <button
+                      className="icon-btn sm"
+                      title="Larger text (Ctrl+=)"
+                      aria-label="Increase preview text size"
+                      disabled={activeFontSize >= 22}
+                      onClick={() => stepFontSize(1)}
+                    >
+                      A+
+                    </button>
+                  </div>
+                )}
                 {canEdit && (
                   <button
                     onClick={() => {
@@ -289,6 +478,14 @@ export function FilePreviewModal({
                 </button>
               </>
             )}
+            <button
+              className="icon-btn"
+              aria-label={maximized ? 'Restore preview size' : 'Maximize preview'}
+              title={maximized ? 'Restore size (Ctrl+Alt+M)' : 'Full window (Ctrl+Alt+M)'}
+              onClick={toggleMaximized}
+            >
+              <Icon name={maximized ? 'restore' : 'maximize'} size={14} />
+            </button>
             <button
               autoFocus
               className="icon-btn"
@@ -438,13 +635,22 @@ export function FilePreviewModal({
         )}
 
         {!editing && data?.kind === 'markdown' && data.content !== undefined && viewMode === 'rendered' && (
-          <div className="preview-markdown" tabIndex={0}>
-            {renderMarkdownDocument(data.content, handleMarkdownLink)}
+          <div
+            className={`preview-markdown${wide ? ' wide' : ''}`}
+            style={{ fontSize: `${activeFontSize}px` }}
+            tabIndex={0}
+          >
+            {renderedMarkdown}
           </div>
         )}
 
         {!editing && data?.content !== undefined && (!isRich || viewMode === 'source') && (
-          <div className="preview-code" tabIndex={0} aria-label="File contents">
+          <div
+            className="preview-code"
+            style={{ fontSize: `${activeFontSize}px` }}
+            tabIndex={0}
+            aria-label="File contents"
+          >
             {lines.map((lineText, idx) => {
               const lineNum = (data.startLine ?? 1) + idx;
               const isTarget = lineNum === data.line;
@@ -481,6 +687,14 @@ export function FilePreviewModal({
               );
             })}
           </div>
+        )}
+
+        {!maximized && (
+          <div
+            className="preview-resize"
+            title="Drag to resize preview"
+            onPointerDown={startResize}
+          />
         )}
       </section>
     </div>
