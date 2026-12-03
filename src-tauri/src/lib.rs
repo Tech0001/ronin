@@ -1,9 +1,11 @@
 pub mod daemon_client;
 pub mod files;
+pub mod rex_client;
 pub mod state;
 pub mod theme;
 
 use crate::daemon_client::DaemonClient;
+use crate::rex_client::RexClient;
 use crate::files::{
     clipboard_read, clipboard_write, list_directory, live_process_cwd, open_external,
     quick_open_files, read_file_preview, read_git_branch, search_workspace, write_text_file,
@@ -18,12 +20,32 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 struct AppState {
     daemon: DaemonClient,
+    rex: RexClient,
     workspace: Mutex<WorkspaceState>,
     _theme_watcher: Mutex<Option<RecommendedWatcher>>,
+}
+
+impl AppState {
+    fn use_rex(&self) -> bool {
+        self.workspace
+            .lock()
+            .unwrap()
+            .settings
+            .terminal_backend
+            .eq_ignore_ascii_case("rex")
+    }
+
+    fn known_pid(&self, id: u32) -> Option<u32> {
+        if self.use_rex() {
+            self.rex.known_pid(id)
+        } else {
+            self.daemon.known_pid(id)
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -37,6 +59,7 @@ struct BootstrapPayload {
     connected: bool,
     daemon_pid: Option<u32>,
     runtime_dir: String,
+    backend: String,
     terminals: Vec<RemoteTerminal>,
 }
 
@@ -46,6 +69,7 @@ struct DaemonStatus {
     connected: bool,
     pid: Option<u32>,
     runtime_dir: String,
+    backend: String,
 }
 
 fn platform_default_shell() -> String {
@@ -62,15 +86,36 @@ fn platform_default_shell() -> String {
 #[tauri::command]
 async fn app_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
     let workspace = state.workspace.lock().unwrap().clone();
+    let use_rex = workspace.settings.terminal_backend.eq_ignore_ascii_case("rex");
+    state.daemon.set_active(!use_rex);
+    state.rex.set_active(use_rex);
+
     let theme = load_theme();
-    let terminals = match state.daemon.list().await {
-        Ok(list) => list,
-        Err(_) => Vec::new(),
+    let terminals = if use_rex {
+        state.rex.list().await.unwrap_or_default()
+    } else {
+        state.daemon.list().await.unwrap_or_default()
     };
     let home_dir = dirs::home_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/".into());
     let default_shell = platform_default_shell();
+
+    let (connected, daemon_pid, runtime_dir, backend) = if use_rex {
+        (
+            state.rex.is_connected(),
+            None,
+            state.rex.socket_path_string(),
+            "rex".into(),
+        )
+    } else {
+        (
+            state.daemon.is_connected(),
+            state.daemon.daemon_pid(),
+            state.daemon.runtime_dir_string(),
+            "daemon".into(),
+        )
+    };
 
     Ok(BootstrapPayload {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -78,9 +123,10 @@ async fn app_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, S
         default_shell,
         workspace,
         theme,
-        connected: state.daemon.is_connected(),
-        daemon_pid: state.daemon.daemon_pid(),
-        runtime_dir: state.daemon.runtime_dir_string(),
+        connected,
+        daemon_pid,
+        runtime_dir,
+        backend,
         terminals,
     })
 }
@@ -88,19 +134,58 @@ async fn app_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, S
 #[tauri::command]
 async fn workspace_save(
     mut workspace: WorkspaceState,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let snapshot = {
+    let (snapshot, backend_changed, next_is_rex) = {
         let mut guard = state.workspace.lock().unwrap();
+        let prev_is_rex = guard
+            .settings
+            .terminal_backend
+            .eq_ignore_ascii_case("rex");
+        let next_is_rex = workspace
+            .settings
+            .terminal_backend
+            .eq_ignore_ascii_case("rex");
         if workspace.window.is_none() {
             workspace.window = guard.window.clone();
         }
         *guard = workspace.clone();
-        workspace
+        (workspace, prev_is_rex != next_is_rex, next_is_rex)
     };
     tokio::task::spawn_blocking(move || save_state(&snapshot))
         .await
-        .map_err(|e| format!("Task join error: {e}"))?
+        .map_err(|e| format!("Task join error: {e}"))??;
+
+    if backend_changed {
+        state.daemon.set_active(!next_is_rex);
+        state.rex.set_active(next_is_rex);
+        let terminals = if next_is_rex {
+            match state.rex.list().await {
+                Ok(list) => {
+                    let _ = app.emit("daemon:connection", "connected");
+                    list
+                }
+                Err(_) => {
+                    let _ = app.emit("daemon:connection", "reconnecting");
+                    Vec::new()
+                }
+            }
+        } else {
+            match state.daemon.list().await {
+                Ok(list) => {
+                    let _ = app.emit("daemon:connection", "connected");
+                    list
+                }
+                Err(_) => {
+                    let _ = app.emit("daemon:connection", "reconnecting");
+                    Vec::new()
+                }
+            }
+        };
+        let _ = app.emit("daemon:state", terminals);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -110,16 +195,30 @@ fn theme_get() -> ThemePalette {
 
 #[tauri::command]
 async fn daemon_status(state: State<'_, AppState>) -> Result<DaemonStatus, String> {
-    Ok(DaemonStatus {
-        connected: state.daemon.is_connected(),
-        pid: state.daemon.daemon_pid(),
-        runtime_dir: state.daemon.runtime_dir_string(),
-    })
+    if state.use_rex() {
+        Ok(DaemonStatus {
+            connected: state.rex.is_connected(),
+            pid: None,
+            runtime_dir: state.rex.socket_path_string(),
+            backend: "rex".into(),
+        })
+    } else {
+        Ok(DaemonStatus {
+            connected: state.daemon.is_connected(),
+            pid: state.daemon.daemon_pid(),
+            runtime_dir: state.daemon.runtime_dir_string(),
+            backend: "daemon".into(),
+        })
+    }
 }
 
 #[tauri::command]
 async fn daemon_list(state: State<'_, AppState>) -> Result<Vec<RemoteTerminal>, String> {
-    state.daemon.list().await
+    if state.use_rex() {
+        state.rex.list().await
+    } else {
+        state.daemon.list().await
+    }
 }
 
 #[tauri::command]
@@ -130,39 +229,66 @@ async fn terminal_start(
     rows: Option<u16>,
     state: State<'_, AppState>,
 ) -> Result<RemoteTerminal, String> {
-    let shell_setting = state.workspace.lock().unwrap().settings.shell.trim().to_string();
+    let (shell_setting, lane_name, use_rex) = {
+        let guard = state.workspace.lock().unwrap();
+        let shell = guard.settings.shell.trim().to_string();
+        let name = guard
+            .lanes
+            .iter()
+            .find(|l| l.process_id == id)
+            .map(|l| l.name.clone());
+        let use_rex = guard
+            .settings
+            .terminal_backend
+            .eq_ignore_ascii_case("rex");
+        (shell, name, use_rex)
+    };
     let shell = if !shell_setting.is_empty() {
         shell_setting
     } else {
         platform_default_shell()
     };
     let env: HashMap<String, String> = std::env::vars().collect();
-    state
-        .daemon
-        .start(StartTerminal {
-            id,
-            cwd,
-            shell,
-            env,
-            cols,
-            rows,
-        })
-        .await
+    let req = StartTerminal {
+        id,
+        cwd,
+        shell,
+        env,
+        cols,
+        rows,
+    };
+    if use_rex {
+        state.rex.start(req, lane_name).await
+    } else {
+        state.daemon.start(req).await
+    }
 }
 
 #[tauri::command]
 async fn terminal_attach(id: u32, state: State<'_, AppState>) -> Result<TerminalSnapshot, String> {
-    state.daemon.attach(id).await
+    if state.use_rex() {
+        state.rex.attach(id).await
+    } else {
+        state.daemon.attach(id).await
+    }
 }
 
 #[tauri::command]
 async fn terminal_detach(id: u32, state: State<'_, AppState>) -> Result<(), String> {
-    state.daemon.detach(id).await
+    if state.use_rex() {
+        state.rex.detach(id).await
+    } else {
+        state.daemon.detach(id).await
+    }
 }
 
 #[tauri::command]
 async fn terminal_write(id: u32, data: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.daemon.write(id, data).await
+    if state.use_rex() {
+        state.rex.write(id, data).await
+    } else {
+        state.daemon.write(id, data).await
+    }
 }
 
 #[tauri::command]
@@ -172,22 +298,41 @@ async fn terminal_resize(
     rows: u16,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state.daemon.resize(id, cols, rows).await
+    if state.use_rex() {
+        state.rex.resize(id, cols, rows).await
+    } else {
+        state.daemon.resize(id, cols, rows).await
+    }
 }
 
 #[tauri::command]
 async fn terminal_kill(id: u32, state: State<'_, AppState>) -> Result<(), String> {
-    state.daemon.kill(id).await
+    if state.use_rex() {
+        state.rex.kill(id).await
+    } else {
+        state.daemon.kill(id).await
+    }
 }
 
 #[tauri::command]
 async fn terminal_refresh_display(id: u32, state: State<'_, AppState>) -> Result<(), String> {
-    let terminals = state.daemon.list().await?;
+    let use_rex = state.use_rex();
+    let terminals = if use_rex {
+        state.rex.list().await?
+    } else {
+        state.daemon.list().await?
+    };
     if let Some(t) = terminals.into_iter().find(|t| t.id == id && t.running) {
         let nudged = if t.cols < 1000 { t.cols + 1 } else { t.cols - 1 };
-        let _ = state.daemon.resize(id, nudged, t.rows).await;
-        tokio::time::sleep(Duration::from_millis(140)).await;
-        let _ = state.daemon.resize(id, t.cols, t.rows).await;
+        if use_rex {
+            let _ = state.rex.resize(id, nudged, t.rows).await;
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            let _ = state.rex.resize(id, t.cols, t.rows).await;
+        } else {
+            let _ = state.daemon.resize(id, nudged, t.rows).await;
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            let _ = state.daemon.resize(id, t.cols, t.rows).await;
+        }
     }
     Ok(())
 }
@@ -209,7 +354,7 @@ async fn terminal_copy(
             .map_err(|e| format!("Task join error: {e}"))??;
         return Ok("clipboard".into());
     }
-    let shell_pid = state.daemon.known_pid(id);
+    let shell_pid = state.known_pid(id);
     if let Some(pid) = shell_pid {
         let is_pi = tokio::task::spawn_blocking(move || foreground_agent(pid))
             .await
@@ -225,7 +370,11 @@ async fn terminal_copy(
             .await
             .unwrap_or(true);
             if !auto_copy {
-                state.daemon.write(id, "\x18".into()).await?;
+                if state.use_rex() {
+                    state.rex.write(id, "\x18".into()).await?;
+                } else {
+                    state.daemon.write(id, "\x18".into()).await?;
+                }
                 return Ok("pi".into());
             }
         }
@@ -235,17 +384,32 @@ async fn terminal_copy(
 
 #[tauri::command]
 async fn daemon_stop_all(state: State<'_, AppState>) -> Result<(), String> {
-    state.daemon.stop_all().await
+    if state.use_rex() {
+        state.rex.stop_all().await
+    } else {
+        state.daemon.stop_all().await
+    }
 }
 
 #[tauri::command]
 async fn daemon_restart(state: State<'_, AppState>) -> Result<DaemonStatus, String> {
-    state.daemon.restart().await?;
-    Ok(DaemonStatus {
-        connected: state.daemon.is_connected(),
-        pid: state.daemon.daemon_pid(),
-        runtime_dir: state.daemon.runtime_dir_string(),
-    })
+    if state.use_rex() {
+        state.rex.reconnect().await?;
+        Ok(DaemonStatus {
+            connected: state.rex.is_connected(),
+            pid: None,
+            runtime_dir: state.rex.socket_path_string(),
+            backend: "rex".into(),
+        })
+    } else {
+        state.daemon.restart().await?;
+        Ok(DaemonStatus {
+            connected: state.daemon.is_connected(),
+            pid: state.daemon.daemon_pid(),
+            runtime_dir: state.daemon.runtime_dir_string(),
+            backend: "daemon".into(),
+        })
+    }
 }
 
 #[tauri::command]
@@ -331,7 +495,7 @@ async fn fs_lane_git_info(
     let queries: Vec<(u32, String, Option<String>, Option<u32>)> = lanes
         .into_iter()
         .map(|l| {
-            let pid = state.daemon.known_pid(l.id);
+            let pid = state.known_pid(l.id);
             (l.id, l.cwd, l.project_dir, pid)
         })
         .collect();
@@ -413,11 +577,19 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let daemon = DaemonClient::new(handle.clone());
+            let rex = RexClient::new(handle.clone());
             let watcher = watch_omarchy_theme(handle.clone());
             let workspace = load_state();
+            let use_rex = workspace
+                .settings
+                .terminal_backend
+                .eq_ignore_ascii_case("rex");
+            daemon.set_active(!use_rex);
+            rex.set_active(use_rex);
             let saved_window = workspace.window.clone();
             app.manage(AppState {
                 daemon,
+                rex,
                 workspace: Mutex::new(workspace),
                 _theme_watcher: Mutex::new(watcher),
             });

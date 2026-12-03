@@ -76,6 +76,8 @@ pub struct AppSettings {
     pub auto_start_lanes: bool,
     #[serde(default)]
     pub show_hidden_files: bool,
+    #[serde(default = "default_terminal_backend")]
+    pub terminal_backend: String,
 }
 
 fn default_font_size() -> u16 {
@@ -102,6 +104,10 @@ fn default_sidebar_width() -> u32 {
     272
 }
 
+fn default_terminal_backend() -> String {
+    "daemon".into()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -113,6 +119,7 @@ impl Default for AppSettings {
             cursor_blink: false,
             auto_start_lanes: true,
             show_hidden_files: false,
+            terminal_backend: default_terminal_backend(),
         }
     }
 }

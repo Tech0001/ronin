@@ -71,6 +71,7 @@ const DEFAULT_WORKSPACE: WorkspaceState = {
     cursorBlink: false,
     autoStartLanes: true,
     showHiddenFiles: false,
+    terminalBackend: 'daemon',
   },
 };
 
@@ -88,6 +89,7 @@ export function App() {
     connected: false,
     pid: null,
     runtimeDir: '',
+    backend: 'daemon',
   });
   const [reconnectCounter, setReconnectCounter] = useState(0);
   const [maximizedId, setMaximizedId] = useState<number | null>(null);
@@ -302,6 +304,7 @@ export function App() {
           connected: data.connected,
           pid: data.daemonPid ?? null,
           runtimeDir: data.runtimeDir,
+          backend: data.backend ?? data.workspace.settings.terminalBackend ?? 'daemon',
         });
         const map = new Map<number, RemoteTerminal>();
         for (const t of data.terminals) map.set(t.id, t);
@@ -1824,9 +1827,17 @@ export function App() {
           theme={theme}
           daemon={daemon}
           runningCount={runningCount}
-          onChangeSettings={(settings: AppSettings) =>
-            updateWorkspace((prev) => ({ ...prev, settings }), true)
-          }
+          onChangeSettings={(settings: AppSettings) => {
+            const backendChanged =
+              (settings.terminalBackend ?? 'daemon') !==
+              (workspaceRef.current.settings.terminalBackend ?? 'daemon');
+            updateWorkspace((prev) => ({ ...prev, settings }), true);
+            if (backendChanged) {
+              setTimeout(() => {
+                void api.daemonStatus().then(setDaemon).catch(() => {});
+              }, 150);
+            }
+          }}
           onStopAll={handleStopAll}
           onRestartDaemon={handleRestartDaemon}
           onClose={() => {

@@ -47,6 +47,7 @@ export interface TaskItem {
 }
 
 export type TerminalSelectionStyle = 'solid' | 'theme';
+export type TerminalBackend = 'daemon' | 'rex';
 export type SidebarTab = 'explorer' | 'search' | 'lanes';
 
 export interface AppSettings {
@@ -58,6 +59,7 @@ export interface AppSettings {
   cursorBlink: boolean;
   autoStartLanes: boolean;
   showHiddenFiles: boolean;
+  terminalBackend?: TerminalBackend;
 }
 
 export interface WorkspaceState {
@@ -103,6 +105,7 @@ export interface BootstrapPayload {
   connected: boolean;
   daemonPid?: number | null;
   runtimeDir: string;
+  backend?: TerminalBackend;
   terminals: RemoteTerminal[];
 }
 
@@ -110,6 +113,7 @@ export interface DaemonStatus {
   connected: boolean;
   pid?: number | null;
   runtimeDir: string;
+  backend?: TerminalBackend;
 }
 
 export interface DirEntryItem {

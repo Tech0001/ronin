@@ -486,22 +486,58 @@ export function SettingsModal({
           </section>
 
           <section className="settings-section">
-            <h3>Persistent Rust Terminal Daemon</h3>
+            <h3>Terminal Backend</h3>
+            <div className="setting-row">
+              <div>
+                <strong>Session provider</strong>
+                <small>
+                  {(settings.terminalBackend ?? 'daemon') === 'rex'
+                    ? 'Uses your local Rex server (visible in Rex Mac & iOS apps)'
+                    : 'Uses Ronin’s built-in Rust daemon (default)'}
+                </small>
+              </div>
+              <div className="segmented">
+                <button
+                  className={(settings.terminalBackend ?? 'daemon') === 'daemon' ? 'active' : ''}
+                  onClick={() =>
+                    onChangeSettings({ ...settings, terminalBackend: 'daemon' })
+                  }
+                >
+                  Ronin Daemon
+                </button>
+                <button
+                  className={settings.terminalBackend === 'rex' ? 'active' : ''}
+                  onClick={() =>
+                    onChangeSettings({ ...settings, terminalBackend: 'rex' })
+                  }
+                >
+                  Rex Server
+                </button>
+              </div>
+            </div>
             <p className="settings-desc">
-              Terminals run inside a detached pure-Rust daemon in its own systemd scope. Closing
-              or reloading Ronin keeps every running agent and its scrollback intact.
+              {(settings.terminalBackend ?? 'daemon') === 'rex'
+                ? 'Terminals run as native Rex sessions on your local Rex server. Any lane started in Ronin automatically appears in Rex on macOS & iOS so you can pick up live agents from your phone.'
+                : 'Terminals run inside a detached pure-Rust daemon in its own systemd scope. Closing or reloading Ronin keeps every running agent and its scrollback intact.'}
             </p>
             <div className="daemon-stats">
               <div>
                 <span>Status</span>
                 <strong className={daemon.connected ? 'ok-text' : 'warn-text'}>
-                  {daemon.connected ? 'Connected' : 'Reconnecting'}
+                  {daemon.connected ? 'Connected' : 'Disconnected'}
                 </strong>
               </div>
-              <div>
-                <span>Daemon PID</span>
-                <code>{daemon.pid ?? '—'}</code>
-              </div>
+              {(settings.terminalBackend ?? 'daemon') === 'rex' ? (
+                <div>
+                  <span>Rex Socket</span>
+                  <code title={daemon.runtimeDir}>{daemon.runtimeDir || '—'}</code>
+                </div>
+              ) : (
+                <div>
+                  <span>Daemon PID</span>
+                  <code>{daemon.pid ?? '—'}</code>
+                </div>
+              )}
               <div>
                 <span>Running shells</span>
                 <strong>{runningCount}</strong>
@@ -511,8 +547,13 @@ export function SettingsModal({
               <button onClick={onStopAll} disabled={runningCount === 0}>
                 Stop all running terminals
               </button>
-              <button className="btn-danger" onClick={onRestartDaemon}>
-                Restart background daemon
+              <button
+                className={(settings.terminalBackend ?? 'daemon') === 'rex' ? '' : 'btn-danger'}
+                onClick={onRestartDaemon}
+              >
+                {(settings.terminalBackend ?? 'daemon') === 'rex'
+                  ? 'Reconnect to Rex server'
+                  : 'Restart background daemon'}
               </button>
             </div>
           </section>

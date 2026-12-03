@@ -275,6 +275,7 @@ struct Connection {
 pub struct DaemonClient {
     runtime_dir: PathBuf,
     app: AppHandle,
+    active: Arc<AtomicBool>,
     conn: Arc<Mutex<Option<Connection>>>,
     connect_lock: Arc<AsyncMutex<()>>,
     counter: Arc<AtomicU64>,
@@ -287,12 +288,17 @@ impl DaemonClient {
         Self {
             runtime_dir: runtime_directory(),
             app,
+            active: Arc::new(AtomicBool::new(true)),
             conn: Arc::new(Mutex::new(None)),
             connect_lock: Arc::new(AsyncMutex::new(())),
             counter: Arc::new(AtomicU64::new(1)),
             reconnecting: Arc::new(AtomicBool::new(false)),
             known_terminals: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::SeqCst);
     }
 
     pub fn daemon_pid(&self) -> Option<u32> {
@@ -390,7 +396,9 @@ impl DaemonClient {
                                                 map.insert(t.id, t.clone());
                                             }
                                         }
-                                        let _ = app_handle.emit("daemon:state", &terminals);
+                                        if client_for_reconnect.active.load(Ordering::SeqCst) {
+                                            let _ = app_handle.emit("daemon:state", &terminals);
+                                        }
                                     }
                                     DaemonEvent::Output {
                                         id,
@@ -398,15 +406,17 @@ impl DaemonClient {
                                         seq,
                                         data,
                                     } => {
-                                        let _ = app_handle.emit(
-                                            "daemon:output",
-                                            OutputPayload {
-                                                id,
-                                                generation,
-                                                seq,
-                                                data,
-                                            },
-                                        );
+                                        if client_for_reconnect.active.load(Ordering::SeqCst) {
+                                            let _ = app_handle.emit(
+                                                "daemon:output",
+                                                OutputPayload {
+                                                    id,
+                                                    generation,
+                                                    seq,
+                                                    data,
+                                                },
+                                            );
+                                        }
                                     }
                                 },
                                 DaemonMessage::Response(resp) => {
@@ -441,7 +451,7 @@ impl DaemonClient {
                     "Terminal connection lost; input was not retried.".into()
                 ));
             }
-            if was_connected {
+            if was_connected && client_for_reconnect.active.load(Ordering::SeqCst) {
                 let _ = app_handle.emit("daemon:connection", "reconnecting");
                 client_for_reconnect.schedule_reconnect();
             }
@@ -477,7 +487,9 @@ impl DaemonClient {
             pending,
             daemon_pid: info.pid,
         });
-        let _ = self.app.emit("daemon:connection", "connected");
+        if self.active.load(Ordering::SeqCst) {
+            let _ = self.app.emit("daemon:connection", "connected");
+        }
         Ok(())
     }
 
@@ -489,12 +501,14 @@ impl DaemonClient {
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                if client.is_connected() {
+                if !client.active.load(Ordering::SeqCst) || client.is_connected() {
                     break;
                 }
                 if client.ensure_connected().await.is_ok() {
                     if let Ok(list) = client.list().await {
-                        let _ = client.app.emit("daemon:state", &list);
+                        if client.active.load(Ordering::SeqCst) {
+                            let _ = client.app.emit("daemon:state", &list);
+                        }
                     }
                     break;
                 }
