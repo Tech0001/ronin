@@ -38,6 +38,8 @@ pub struct Lane {
     pub height: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size: Option<u16>,
+    #[serde(default)]
+    pub collapsed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -44,7 +44,8 @@ export function FilePreviewModal({
   const selectedLineRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
-  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const interactionCleanupRef = useRef<(() => void) | null>(null);
+  const [dragging, setDragging] = useState(false);
   const [imageError, setImageError] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [viewMode, setViewMode] = useState<'rendered' | 'source'>('rendered');
@@ -58,6 +59,24 @@ export function FilePreviewModal({
   const [customSize, setCustomSize] = useState<{ width: number; height: number } | null>(() =>
     readPref<{ width: number; height: number } | null>('ronin.preview.size', null),
   );
+  const [position, setPosition] = useState<{ x: number; y: number }>(() => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 860;
+    const savedSize = readPref<{ width: number; height: number } | null>('ronin.preview.size', null);
+    const w = Math.min(savedSize?.width ?? Math.min(1260, Math.round(vw * 0.92)), vw - 24);
+    const h = Math.min(savedSize?.height ?? Math.min(880, Math.round(vh * 0.88)), vh - 24);
+    const savedPos = readPref<{ x: number; y: number } | null>('ronin.preview.pos', null);
+    if (savedPos && Number.isFinite(savedPos.x) && Number.isFinite(savedPos.y)) {
+      return {
+        x: Math.round(Math.max(-w + 160, Math.min(vw - 160, savedPos.x))),
+        y: Math.round(Math.max(0, Math.min(vh - 48, savedPos.y))),
+      };
+    }
+    return {
+      x: Math.max(12, Math.round((vw - w) / 2)),
+      y: Math.max(12, Math.round((vh - h) / 2)),
+    };
+  });
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
@@ -72,7 +91,24 @@ export function FilePreviewModal({
   const defaultFontSize = data?.kind === 'markdown' && viewMode === 'rendered' ? 14 : 13;
   const activeFontSize = fontSize ?? defaultFontSize;
 
-  useEffect(() => () => resizeCleanupRef.current?.(), []);
+  useEffect(() => () => interactionCleanupRef.current?.(), []);
+
+  useEffect(() => {
+    const onWinResize = () => {
+      setPosition((prev) => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const rect = modalRef.current?.getBoundingClientRect();
+        const w = rect?.width ?? customSize?.width ?? Math.min(1260, Math.round(vw * 0.92));
+        return {
+          x: Math.round(Math.max(-w + 160, Math.min(vw - 160, prev.x))),
+          y: Math.round(Math.max(0, Math.min(vh - 48, prev.y))),
+        };
+      });
+    };
+    window.addEventListener('resize', onWinResize);
+    return () => window.removeEventListener('resize', onWinResize);
+  }, [customSize?.width]);
 
   const toggleMaximized = () => {
     setMaximized((prev) => {
@@ -105,43 +141,123 @@ export function FilePreviewModal({
     writePref('ronin.preview.fontSize', null);
   };
 
-  const startResize = (e: React.PointerEvent) => {
+  const startDrag = (e: React.PointerEvent) => {
     if (maximized || e.button !== 0 || !modalRef.current) return;
+    if ((e.target as Element).closest('button, input, a')) return;
+    modalRef.current.focus({ preventScroll: true });
     e.preventDefault();
     e.stopPropagation();
-    resizeCleanupRef.current?.();
-    const rect = modalRef.current.getBoundingClientRect();
+    interactionCleanupRef.current?.();
+    const el = modalRef.current;
+    const rect = el.getBoundingClientRect();
     const startX = e.clientX;
     const startY = e.clientY;
-    const startW = rect.width;
-    const startH = rect.height;
-    let latest = { width: Math.round(startW), height: Math.round(startH) };
+    const origX = rect.left;
+    const origY = rect.top;
+    const width = rect.width;
+    let latest = { x: Math.round(origX), y: Math.round(origY) };
+    let rafId: number | null = null;
+    setDragging(true);
+
+    const applyFrame = () => {
+      rafId = null;
+      el.style.left = `${latest.x}px`;
+      el.style.top = `${latest.y}px`;
+    };
 
     const onMove = (ev: PointerEvent) => {
-      // Centered flex modal expands symmetrically, so double cursor delta tracks the corner smoothly.
-      const maxW = Math.max(600, window.innerWidth - 24);
-      const maxH = Math.max(420, window.innerHeight - 24);
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
       latest = {
-        width: Math.round(Math.max(560, Math.min(maxW, startW + (ev.clientX - startX) * 2))),
-        height: Math.round(Math.max(400, Math.min(maxH, startH + (ev.clientY - startY) * 2))),
+        x: Math.round(Math.max(-width + 160, Math.min(vw - 160, origX + (ev.clientX - startX)))),
+        y: Math.round(Math.max(0, Math.min(vh - 48, origY + (ev.clientY - startY)))),
       };
-      setCustomSize(latest);
+      if (rafId === null) {
+        rafId = requestAnimationFrame(applyFrame);
+      }
     };
 
     const cleanup = () => {
-      writePref('ronin.preview.size', latest);
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      el.style.left = `${latest.x}px`;
+      el.style.top = `${latest.y}px`;
+      setPosition(latest);
+      setDragging(false);
+      writePref('ronin.preview.pos', latest);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', cleanup);
       window.removeEventListener('pointercancel', cleanup);
       window.removeEventListener('blur', cleanup);
-      resizeCleanupRef.current = null;
+      interactionCleanupRef.current = null;
     };
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', cleanup);
     window.addEventListener('pointercancel', cleanup);
     window.addEventListener('blur', cleanup);
-    resizeCleanupRef.current = cleanup;
+    interactionCleanupRef.current = cleanup;
+  };
+
+  const startResize = (e: React.PointerEvent) => {
+    if (maximized || e.button !== 0 || !modalRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    interactionCleanupRef.current?.();
+    const el = modalRef.current;
+    const rect = el.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startW = rect.width;
+    const startH = rect.height;
+    const origX = rect.left;
+    const origY = rect.top;
+    let latest = { width: Math.round(startW), height: Math.round(startH) };
+    let rafId: number | null = null;
+    setDragging(true);
+
+    const applyFrame = () => {
+      rafId = null;
+      el.style.width = `${latest.width}px`;
+      el.style.height = `${latest.height}px`;
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      const maxW = Math.max(420, window.innerWidth - Math.max(8, origX) - 8);
+      const maxH = Math.max(300, window.innerHeight - Math.max(8, origY) - 8);
+      latest = {
+        width: Math.round(Math.max(420, Math.min(maxW, startW + (ev.clientX - startX)))),
+        height: Math.round(Math.max(300, Math.min(maxH, startH + (ev.clientY - startY)))),
+      };
+      if (rafId === null) {
+        rafId = requestAnimationFrame(applyFrame);
+      }
+    };
+
+    const cleanup = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      el.style.width = `${latest.width}px`;
+      el.style.height = `${latest.height}px`;
+      setCustomSize(latest);
+      setDragging(false);
+      writePref('ronin.preview.size', latest);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      window.removeEventListener('blur', cleanup);
+      interactionCleanupRef.current = null;
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+    window.addEventListener('blur', cleanup);
+    interactionCleanupRef.current = cleanup;
   };
 
   useEffect(() => {
@@ -180,6 +296,14 @@ export function FilePreviewModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const root = modalRef.current;
+      const inPreview = Boolean(
+        root &&
+          ((e.target instanceof Node && root.contains(e.target)) ||
+            (document.activeElement && root.contains(document.activeElement))),
+      );
+      if (!inPreview) return;
+
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -302,38 +426,37 @@ export function FilePreviewModal({
     return renderMarkdownDocument(data.content, handleMarkdownLink);
   }, [data?.kind, data?.content, parentDir]);
 
-  const modalStyle =
-    !maximized && customSize
-      ? {
-          width: Math.min(customSize.width, window.innerWidth - 24),
-          height: Math.min(customSize.height, window.innerHeight - 24),
-        }
-      : undefined;
+  const modalStyle: React.CSSProperties | undefined = maximized
+    ? undefined
+    : {
+        left: position.x,
+        top: position.y,
+        ...(customSize
+          ? {
+              width: Math.min(customSize.width, window.innerWidth - 16),
+              height: Math.min(customSize.height, window.innerHeight - 16),
+            }
+          : {}),
+      };
 
   return (
-    <div
-      className="modal-backdrop"
-      role="presentation"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <section
+      ref={modalRef}
+      className={`preview-modal floating${maximized ? ' maximized' : ''}${dragging ? ' dragging' : ''}`}
+      style={modalStyle}
+      role="dialog"
+      aria-labelledby="file-preview-title"
+      tabIndex={-1}
+      onKeyDown={(e) => e.stopPropagation()}
     >
-      <section
-        ref={modalRef}
-        className={`preview-modal${maximized ? ' maximized' : ''}`}
-        style={modalStyle}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="file-preview-title"
-        onKeyDown={(e) => e.stopPropagation()}
+      <header
+        className="preview-header"
+        onPointerDown={startDrag}
+        onDoubleClick={(e) => {
+          if ((e.target as Element).closest('button')) return;
+          toggleMaximized();
+        }}
       >
-        <header
-          className="preview-header"
-          onDoubleClick={(e) => {
-            if ((e.target as Element).closest('button')) return;
-            toggleMaximized();
-          }}
-        >
           <div className="preview-heading">
             <div className="preview-title-row">
               <Icon name="file" size={14} />
@@ -689,14 +812,13 @@ export function FilePreviewModal({
           </div>
         )}
 
-        {!maximized && (
-          <div
-            className="preview-resize"
-            title="Drag to resize preview"
-            onPointerDown={startResize}
-          />
-        )}
-      </section>
-    </div>
+      {!maximized && (
+        <div
+          className="preview-resize"
+          title="Drag to resize preview"
+          onPointerDown={startResize}
+        />
+      )}
+    </section>
   );
 }

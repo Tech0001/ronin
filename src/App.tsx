@@ -16,6 +16,7 @@ import { api } from './lib/api';
 import {
   arrangeTerminalPanels,
   autoFitPanels,
+  COLLAPSED_PANE_HEIGHT,
   dropTerminalPanel,
 } from './lib/terminalLayout';
 import { baseName, shortenHome } from './lib/terminalFiles';
@@ -430,6 +431,14 @@ export function App() {
     };
   }, [booted, gitDepsKey, daemon.connected]);
 
+  const collapsedDepsKey = useMemo(
+    () =>
+      visibleLanes
+        .map((l) => `${l.processId}:${l.collapsed ? 1 : 0}`)
+        .join(','),
+    [visibleLanes],
+  );
+
   // Auto-fit visible tab panels when viewport, columns, tab, or visible lane count changes
   useEffect(() => {
     if (
@@ -463,6 +472,7 @@ export function App() {
     workspace.columns,
     activeTabId,
     visibleLanes.length,
+    collapsedDepsKey,
     canvasSize.width,
     canvasSize.height,
     maximizedId,
@@ -1153,10 +1163,38 @@ export function App() {
     [workspace.lanes, remotes],
   );
 
+  const toggleLaneCollapsed = (laneId: number) => {
+    const target = workspaceRef.current.lanes.find((l) => l.processId === laneId);
+    if (!target) return;
+    const nextCollapsed = !target.collapsed;
+    if (nextCollapsed && maximizedId === laneId) {
+      setMaximizedId(null);
+    }
+    updateWorkspace((prev) => {
+      const updated = prev.lanes.map((l) =>
+        l.processId === laneId ? { ...l, collapsed: nextCollapsed } : l,
+      );
+      if (prev.autoFit && canvasSize.width && canvasSize.height) {
+        const laneTab = target.tabId || 'main';
+        const active = updated.filter((l) => (l.tabId || 'main') === laneTab);
+        const fitted = autoFitPanels(active, canvasSize.width, canvasSize.height, prev.columns);
+        const byId = new Map(fitted.map((l) => [l.processId, l]));
+        return { ...prev, lanes: updated.map((l) => byId.get(l.processId) ?? l) };
+      }
+      return { ...prev, lanes: updated };
+    }, true);
+    if (!nextCollapsed) {
+      requestAnimationFrame(() => focusLane(laneId));
+    }
+  };
+
   const canvasDimensions = useMemo(() => {
     if (maximizedId !== null) return { width: '100%', height: '100%' };
     const maxW = Math.max(0, ...visibleLanes.map((l) => l.x + l.width + 10));
-    const maxH = Math.max(0, ...visibleLanes.map((l) => l.y + l.height + 10));
+    const maxH = Math.max(
+      0,
+      ...visibleLanes.map((l) => l.y + (l.collapsed ? COLLAPSED_PANE_HEIGHT : l.height) + 10),
+    );
     return { width: maxW, height: maxH };
   }, [visibleLanes, maximizedId]);
 
@@ -1558,6 +1596,7 @@ export function App() {
               const remote = remotes.get(lane.processId);
               const isRunning = Boolean(remote?.running);
               const isMax = maximizedId === lane.processId;
+              const isCollapsed = Boolean(lane.collapsed) && !isMax;
               const needsAttention = attentionIds.has(lane.processId);
               const effectiveFontSize = lane.fontSize ?? workspace.settings.fontSize;
               const git = laneGit.get(lane.processId);
@@ -1571,8 +1610,8 @@ export function App() {
                   key={lane.processId}
                   data-lane-id={lane.processId}
                   className={`lane-card${isMax ? ' maximized' : ''}${
-                    needsAttention ? ' attention' : ''
-                  }`}
+                    isCollapsed ? ' collapsed' : ''
+                  }${needsAttention ? ' attention' : ''}`}
                   onMouseDownCapture={() => {
                     if (needsAttention) clearAttention(lane.processId);
                   }}
@@ -1583,7 +1622,7 @@ export function App() {
                           left: lane.x,
                           top: lane.y,
                           width: lane.width,
-                          height: lane.height,
+                          height: isCollapsed ? COLLAPSED_PANE_HEIGHT : lane.height,
                           display: maximizedId !== null ? 'none' : undefined,
                         }
                   }
@@ -1593,7 +1632,11 @@ export function App() {
                     onPointerDown={(e) => beginPaneDrag(lane, e, false)}
                     onDoubleClick={(e) => {
                       if ((e.target as Element).closest('button')) return;
-                      setMaximizedId((m) => (m === lane.processId ? null : lane.processId));
+                      if (isCollapsed) {
+                        toggleLaneCollapsed(lane.processId);
+                      } else {
+                        setMaximizedId((m) => (m === lane.processId ? null : lane.processId));
+                      }
                     }}
                   >
                     <span
@@ -1656,11 +1699,27 @@ export function App() {
                     </button>
                     <button
                       className="icon-btn xs"
+                      title={isCollapsed ? 'Expand pane' : 'Collapse to header'}
+                      aria-label={isCollapsed ? `Expand ${lane.name}` : `Collapse ${lane.name}`}
+                      onClick={() => toggleLaneCollapsed(lane.processId)}
+                    >
+                      <Icon name={isCollapsed ? 'chevronRight' : 'chevronDown'} size={13} />
+                    </button>
+                    <button
+                      className="icon-btn xs"
                       title={isMax ? 'Restore size' : 'Maximize pane'}
                       aria-label={isMax ? 'Restore size' : 'Maximize pane'}
-                      onClick={() =>
-                        setMaximizedId((m) => (m === lane.processId ? null : lane.processId))
-                      }
+                      onClick={() => {
+                        if (lane.collapsed) {
+                          updateWorkspace((prev) => ({
+                            ...prev,
+                            lanes: prev.lanes.map((l) =>
+                              l.processId === lane.processId ? { ...l, collapsed: false } : l,
+                            ),
+                          }));
+                        }
+                        setMaximizedId((m) => (m === lane.processId ? null : lane.processId));
+                      }}
                     >
                       <Icon name={isMax ? 'restore' : 'maximize'} size={13} />
                     </button>
@@ -1733,7 +1792,7 @@ export function App() {
                     )}
                   </footer>
 
-                  {!isMax && (
+                  {!isMax && !isCollapsed && (
                     <div
                       className="lane-resize"
                       title="Drag to resize"

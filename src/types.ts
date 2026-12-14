@@ -16,6 +16,7 @@ export interface Lane {
   width: number;
   height: number;
   fontSize?: number;
+  collapsed?: boolean;
 }
 
 export interface LaneGitInfo {

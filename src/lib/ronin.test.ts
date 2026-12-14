@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { IBuffer } from '@xterm/xterm';
-import { arrangeTerminalPanels, autoFitPanels, dropTerminalPanel } from './terminalLayout';
+import {
+  arrangeTerminalPanels,
+  autoFitPanels,
+  COLLAPSED_PANE_HEIGHT,
+  dropTerminalPanel,
+} from './terminalLayout';
 import { terminalLinkMode, terminalLinks } from './terminalLinks';
 import { quoteTerminalPaths, shortenHome, terminalDropPaths, TERMINAL_PATHS_MIME } from './terminalFiles';
 import { terminalShortcut } from './terminalShortcuts';
@@ -40,6 +45,25 @@ describe('terminalLayout', () => {
     expect(fitted[1].x).toBeGreaterThan(fitted[0].x + fitted[0].width);
     expect(fitted[2].y).toBeGreaterThan(fitted[0].y + fitted[0].height);
     expect(fitted[0].width).toBe(fitted[1].width);
+  });
+
+  it('tucks collapsed panels into a bottom header strip and expands remaining panels', () => {
+    const panels = [
+      { processId: 1, x: 0, y: 0, width: 300, height: 300, collapsed: false },
+      { processId: 2, x: 0, y: 0, width: 300, height: 300, collapsed: true },
+      { processId: 3, x: 0, y: 0, width: 300, height: 300, collapsed: false },
+    ];
+    const fitted = autoFitPanels(panels, 1200, 800, 2);
+    const p1 = fitted.find((p) => p.processId === 1)!;
+    const p2 = fitted.find((p) => p.processId === 2)!;
+    const p3 = fitted.find((p) => p.processId === 3)!;
+    // Expanded panels grow to use full height minus the single collapsed header strip.
+    expect(p1.height).toBeGreaterThan(600);
+    expect(p3.height).toBe(p1.height);
+    // Collapsed panel sits cleanly below expanded panels and preserves its stored height.
+    expect(p2.y).toBeGreaterThanOrEqual(p1.y + p1.height);
+    expect(p2.y + COLLAPSED_PANE_HEIGHT).toBeLessThanOrEqual(800);
+    expect(p2.height).toBe(300);
   });
 
   it('reorders panels when dropped substantially onto another pane', () => {

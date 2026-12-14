@@ -1176,6 +1176,16 @@ kbd {
   border-color: color-mix(in srgb, var(--accent) 72%, var(--bg));
 }
 
+.lane-card.collapsed .lane-header {
+  height: 100%;
+  border-bottom: none;
+}
+
+.lane-card.collapsed .terminal-wrap,
+.lane-card.collapsed .lane-footer {
+  display: none;
+}
+
 .lane-ready-pill {
   font-size: 9.5px;
   font-weight: 700;
@@ -1798,7 +1808,8 @@ kbd {
 /* ==================== File Preview Modal ==================== */
 
 .preview-modal {
-  position: relative;
+  position: fixed;
+  z-index: 1000;
   width: min(1260px, 92vw);
   height: min(880px, 88vh);
   display: flex;
@@ -1806,11 +1817,24 @@ kbd {
   background: var(--bg);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
   overflow: hidden;
+  outline: none;
+  contain: layout style paint;
+}
+
+.preview-modal:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--line-strong));
+}
+
+.preview-modal.dragging {
+  user-select: none;
+  box-shadow: none;
 }
 
 .preview-modal.maximized {
+  left: 10px;
+  top: 10px;
   width: calc(100vw - 20px);
   height: calc(100vh - 20px);
   border-radius: var(--radius-md);
@@ -1871,6 +1895,20 @@ kbd {
   background: var(--chrome-bg);
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
+  cursor: grab;
+  user-select: none;
+}
+
+.preview-modal.dragging .preview-header {
+  cursor: grabbing;
+}
+
+.preview-modal.maximized .preview-header {
+  cursor: default;
+}
+
+.preview-header button {
+  cursor: pointer;
 }
 
 .preview-heading {

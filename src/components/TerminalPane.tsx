@@ -594,7 +594,9 @@ export const TerminalPane = React.memo(function TerminalPane({
     if (!term) return;
     term.options.fontSize = fontSize;
     term.options.fontFamily = fontFamily;
-    fitRef.current?.fit();
+    if (hostRef.current && hostRef.current.clientWidth > 0 && hostRef.current.clientHeight > 0) {
+      fitRef.current?.fit();
+    }
   }, [fontSize, fontFamily]);
 
   useEffect(() => {
