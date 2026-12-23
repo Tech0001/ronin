@@ -39,6 +39,7 @@ export const TerminalPane = React.memo(function TerminalPane({
   lane,
   remote,
   connected,
+  collapsed,
   fontSize,
   defaultFontSize,
   fontFamily,
@@ -52,12 +53,14 @@ export const TerminalPane = React.memo(function TerminalPane({
   onRefreshDisplay,
   onFocusChange,
   onAttention,
+  onWorkingChange,
   onChangeFontSize,
   onDuplicate,
 }: {
   lane: Lane;
   remote?: RemoteTerminal;
   connected: boolean;
+  collapsed?: boolean;
   fontSize: number;
   defaultFontSize: number;
   fontFamily: string;
@@ -71,6 +74,7 @@ export const TerminalPane = React.memo(function TerminalPane({
   onRefreshDisplay: (laneId: number) => void;
   onFocusChange: (laneId: number, focused: boolean) => void;
   onAttention: (laneId: number) => void;
+  onWorkingChange: (laneId: number, working: boolean) => void;
   onChangeFontSize: (laneId: number, size: number | undefined) => void;
   onDuplicate: (lane: Lane) => void;
 }) {
@@ -109,6 +113,8 @@ export const TerminalPane = React.memo(function TerminalPane({
   onFocusRef.current = onFocusChange;
   const onAttentionRef = useRef(onAttention);
   onAttentionRef.current = onAttention;
+  const onWorkingRef = useRef(onWorkingChange);
+  onWorkingRef.current = onWorkingChange;
   const onChangeFontSizeRef = useRef(onChangeFontSize);
   onChangeFontSizeRef.current = onChangeFontSize;
   const themeRef = useRef(theme);
@@ -254,11 +260,19 @@ export const TerminalPane = React.memo(function TerminalPane({
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
     let unfocusedVisibleChars = 0;
     let attentionSent = false;
+    let workingSent = false;
+
+    const setWorking = (next: boolean) => {
+      if (workingSent === next) return;
+      workingSent = next;
+      onWorkingRef.current(lane.processId, next);
+    };
 
     const resetAttentionQuiet = (ms = 2000) => {
       quietUntil = Math.max(quietUntil, Date.now() + ms);
       unfocusedVisibleChars = 0;
       attentionSent = false;
+      setWorking(false);
       if (settleTimer) {
         clearTimeout(settleTimer);
         settleTimer = null;
@@ -479,22 +493,28 @@ export const TerminalPane = React.memo(function TerminalPane({
       state.seq = ev.seq;
       enqueueRef.current?.({ type: 'output', data: ev.data });
 
-      // Detect settled live output on unfocused panes so finished agents subtly signal readiness
-      // without running regex work on heavy background streams after threshold/badge is already hit.
+      // Detect live streaming & settled output on unfocused/collapsed panes so headers show
+      // Working while output flows and Ready once it settles, with zero regex work after thresholds.
       if (attachedRef.current && !focusedRef.current && Date.now() >= quietUntil) {
-        if (attentionSent) return;
-        if (unfocusedVisibleChars < 48) {
+        let sawVisible = workingSent;
+        if (!workingSent || (!attentionSent && unfocusedVisibleChars < 48)) {
           const sample = ev.data.length > 512 ? ev.data.slice(0, 512) : ev.data;
           const plain = sample.replace(ANSI_STRIP_RE, '').trim();
           if (plain.length > 0) {
-            unfocusedVisibleChars += plain.length;
+            sawVisible = true;
+            if (!attentionSent && unfocusedVisibleChars < 48) {
+              unfocusedVisibleChars += plain.length;
+            }
           }
         }
-        if (unfocusedVisibleChars >= 48) {
+        if (sawVisible) {
+          setWorking(true);
           if (settleTimer) clearTimeout(settleTimer);
           settleTimer = setTimeout(() => {
             settleTimer = null;
-            if (!disposed && !focusedRef.current && unfocusedVisibleChars >= 48) {
+            if (disposed) return;
+            setWorking(false);
+            if (!focusedRef.current && !attentionSent && unfocusedVisibleChars >= 48) {
               unfocusedVisibleChars = 0;
               attentionSent = true;
               onAttentionRef.current(lane.processId);
@@ -504,6 +524,7 @@ export const TerminalPane = React.memo(function TerminalPane({
       } else {
         unfocusedVisibleChars = 0;
         attentionSent = false;
+        setWorking(false);
         if (settleTimer) {
           clearTimeout(settleTimer);
           settleTimer = null;
@@ -547,6 +568,7 @@ export const TerminalPane = React.memo(function TerminalPane({
       queue.length = 0;
       enqueueRef.current = null;
       if (settleTimer) clearTimeout(settleTimer);
+      setWorking(false);
       registerOutput(lane.processId, null, outputHandler);
       clearTimeout(resizeTimer);
       observer.disconnect();
@@ -610,6 +632,23 @@ export const TerminalPane = React.memo(function TerminalPane({
     if (!term) return;
     term.options.cursorBlink = cursorBlink;
   }, [cursorBlink]);
+
+  useEffect(() => {
+    if (!collapsed) return;
+    // WebKitGTK may not fire onBlur when display:none hides xterm's textarea; blur explicitly
+    // so unfocused Working/Ready detection always triggers right after collapsing a pane.
+    terminalRef.current?.blur();
+    if (focusedRef.current) {
+      focusedRef.current = false;
+      onFocusRef.current(lane.processId, false);
+    }
+  }, [collapsed, lane.processId]);
+
+  useEffect(() => {
+    if (!running) {
+      onWorkingRef.current(lane.processId, false);
+    }
+  }, [running, lane.processId]);
 
   const acceptFileDrag = (e: React.DragEvent<HTMLDivElement>) => {
     if (!hasTerminalFileData(e.dataTransfer)) return;
@@ -701,6 +740,7 @@ export const TerminalPane = React.memo(function TerminalPane({
           }}
           onFocus={() => {
             focusedRef.current = true;
+            onWorkingRef.current(lane.processId, false);
             flushBgRef.current?.();
             onFocusRef.current(lane.processId, true);
           }}

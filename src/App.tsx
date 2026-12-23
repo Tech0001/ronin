@@ -14,10 +14,17 @@ import type {
 } from './types';
 import { api } from './lib/api';
 import {
+  applyUpwardGravity,
   arrangeTerminalPanels,
   autoFitPanels,
   COLLAPSED_PANE_HEIGHT,
   dropTerminalPanel,
+  expandPanelWithPushDown,
+  snapMovePanel,
+  snapResizePanel,
+  type SnapGuides,
+  swapCollapsedInColumn,
+  toggleCollapseWithGravity,
 } from './lib/terminalLayout';
 import { baseName, shortenHome } from './lib/terminalFiles';
 import { applyThemeToDocument } from './lib/theme';
@@ -97,6 +104,10 @@ export function App() {
   const [displayVersions, setDisplayVersions] = useState<Record<number, number>>({});
   const [searchTriggers, setSearchTriggers] = useState<Record<number, number>>({});
   const [attentionIds, setAttentionIds] = useState<Set<number>>(() => new Set());
+  const attentionIdsRef = useRef(attentionIds);
+  attentionIdsRef.current = attentionIds;
+  const [workingIds, setWorkingIds] = useState<Set<number>>(() => new Set());
+  const [snapGuides, setSnapGuides] = useState<SnapGuides | null>(null);
   const [folderBranches, setFolderBranches] = useState<Record<string, string>>({});
   const [laneGit, setLaneGit] = useState<Map<number, LaneGitInfo>>(() => new Map());
   const laneGitRef = useRef(laneGit);
@@ -104,6 +115,8 @@ export function App() {
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
   const [tabRenameDraft, setTabRenameDraft] = useState('');
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+  const canvasSizeRef = useRef(canvasSize);
+  canvasSizeRef.current = canvasSize;
   const [toast, setToast] = useState<string | null>(null);
 
   // Modals
@@ -484,8 +497,13 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const key = e.key.toLowerCase();
 
-      // Ctrl+Alt pane navigation & maximize (works both inside and outside terminals)
+      // Ctrl+Alt pane navigation, collapse, Ready jump & maximize (works inside and outside terminals)
       if (e.ctrlKey && e.altKey && !e.metaKey && !e.shiftKey) {
+        if (key === 'r') {
+          e.preventDefault();
+          jumpToReadyLaneRef.current();
+          return;
+        }
         const ws = workspaceRef.current;
         const curTab = ws.tabs?.some((t) => t.id === ws.activeTabId)
           ? ws.activeTabId
@@ -498,6 +516,12 @@ export function App() {
           const targetId = activeLaneRef.current ?? onTab[0].processId;
           setMaximizedId((m) => (m === targetId ? null : targetId));
           requestAnimationFrame(() => focusLane(targetId));
+          return;
+        }
+        if (key === 'c') {
+          e.preventDefault();
+          const targetId = activeLaneRef.current ?? onTab[0].processId;
+          toggleLaneCollapsedRef.current(targetId);
           return;
         }
         if (/^[1-9]$/.test(key)) {
@@ -770,6 +794,16 @@ export function App() {
     });
   }, []);
 
+  const handleWorkingChange = useCallback((id: number, working: boolean) => {
+    setWorkingIds((prev) => {
+      if (prev.has(id) === working) return prev;
+      const next = new Set(prev);
+      if (working) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
   const handleTerminalFocusChange = useCallback(
     (id: number, focused: boolean) => {
       terminalFocusedRef.current = focused;
@@ -952,10 +986,15 @@ export function App() {
           await api.terminalKill(lane.processId).catch(() => {});
           if (maximizedId === lane.processId) setMaximizedId(null);
           updateWorkspace(
-            (prev) => ({
-              ...prev,
-              lanes: prev.lanes.filter((l) => l.processId !== lane.processId),
-            }),
+            (prev) => {
+              const remaining = prev.lanes.filter((l) => l.processId !== lane.processId);
+              if (prev.autoFit) return { ...prev, lanes: remaining };
+              const laneTab = lane.tabId || 'main';
+              const onTab = remaining.filter((l) => (l.tabId || 'main') === laneTab);
+              const settled = applyUpwardGravity(onTab);
+              const byId = new Map(settled.map((l) => [l.processId, l]));
+              return { ...prev, lanes: remaining.map((l) => byId.get(l.processId) ?? l) };
+            },
             true,
           );
         })();
@@ -1032,38 +1071,23 @@ export function App() {
 
       const dx = e.clientX - startX + view.scrollLeft - scrollX;
       const dy = e.clientY - startY + view.scrollTop - scrollY;
-      const changed = resize
-        ? {
-            ...lane,
-            width: Math.max(300, lane.width + dx),
-            height: Math.max(220, lane.height + dy),
-          }
-        : { ...lane, x: Math.max(10, lane.x + dx), y: Math.max(10, lane.y + dy) };
-
-      if (resize) {
-        for (const other of original.filter((l) => l.processId !== lane.processId)) {
-          if (
-            other.x >= lane.x + lane.width &&
-            changed.y < other.y + other.height &&
-            changed.y + changed.height > other.y
-          ) {
-            changed.width = Math.min(changed.width, other.x - lane.x - 8);
-          }
-          if (
-            other.y >= lane.y + lane.height &&
-            changed.x < other.x + other.width &&
-            changed.x + changed.width > other.x
-          ) {
-            changed.height = Math.min(changed.height, other.y - lane.y - 8);
-          }
-        }
-      }
+      const siblings = original.filter((l) => l.processId !== lane.processId);
+      const snapped = resize
+        ? snapResizePanel(lane, lane.width + dx, lane.height + dy, siblings, {
+            snap: !e.altKey,
+          })
+        : snapMovePanel(lane, lane.x + dx, lane.y + dy, siblings, {
+            snap: !e.altKey,
+          });
+      const changed = snapped.panel;
+      setSnapGuides(snapped.guides.x !== null || snapped.guides.y !== null ? snapped.guides : null);
       const nextOnTab = original.map((l) => (l.processId === lane.processId ? changed : l));
       workspaceRef.current = { ...workspaceRef.current, lanes: [...otherTabs, ...nextOnTab] };
       setWorkspace(workspaceRef.current);
     };
 
     const finish = (e?: Event) => {
+      setSnapGuides(null);
       const currentTabLanes = workspaceRef.current.lanes.filter(
         (l) => (l.tabId || 'main') === laneTab,
       );
@@ -1170,23 +1194,109 @@ export function App() {
     if (nextCollapsed && maximizedId === laneId) {
       setMaximizedId(null);
     }
+    const size = canvasSizeRef.current;
     updateWorkspace((prev) => {
-      const updated = prev.lanes.map((l) =>
-        l.processId === laneId ? { ...l, collapsed: nextCollapsed } : l,
-      );
-      if (prev.autoFit && canvasSize.width && canvasSize.height) {
-        const laneTab = target.tabId || 'main';
+      const laneTab = target.tabId || 'main';
+      if (prev.autoFit && size.width && size.height) {
+        const updated = prev.lanes.map((l) =>
+          l.processId === laneId ? { ...l, collapsed: nextCollapsed } : l,
+        );
         const active = updated.filter((l) => (l.tabId || 'main') === laneTab);
-        const fitted = autoFitPanels(active, canvasSize.width, canvasSize.height, prev.columns);
+        const fitted = autoFitPanels(active, size.width, size.height, prev.columns);
         const byId = new Map(fitted.map((l) => [l.processId, l]));
         return { ...prev, lanes: updated.map((l) => byId.get(l.processId) ?? l) };
       }
-      return { ...prev, lanes: updated };
+      const active = prev.lanes.filter((l) => (l.tabId || 'main') === laneTab);
+      const settled = toggleCollapseWithGravity(active, laneId, nextCollapsed);
+      const byId = new Map(settled.map((l) => [l.processId, l]));
+      return { ...prev, lanes: prev.lanes.map((l) => byId.get(l.processId) ?? l) };
     }, true);
     if (!nextCollapsed) {
       requestAnimationFrame(() => focusLane(laneId));
     }
   };
+  const toggleLaneCollapsedRef = useRef(toggleLaneCollapsed);
+  toggleLaneCollapsedRef.current = toggleLaneCollapsed;
+
+  const swapCollapsedLane = (laneId: number) => {
+    const target = workspaceRef.current.lanes.find((l) => l.processId === laneId);
+    if (!target || !target.collapsed) return;
+    clearAttention(laneId);
+    const size = canvasSizeRef.current;
+    updateWorkspace((prev) => {
+      const laneTab = target.tabId || 'main';
+      const active = prev.lanes.filter((l) => (l.tabId || 'main') === laneTab);
+      if (prev.autoFit && size.width && size.height) {
+        const swapped = swapCollapsedInColumn(active, laneId);
+        const fitted = autoFitPanels(swapped, size.width, size.height, prev.columns);
+        const byId = new Map(fitted.map((l) => [l.processId, l]));
+        return { ...prev, lanes: prev.lanes.map((l) => byId.get(l.processId) ?? l) };
+      }
+      const swapped = swapCollapsedInColumn(active, laneId);
+      const byId = new Map(swapped.map((l) => [l.processId, l]));
+      return { ...prev, lanes: prev.lanes.map((l) => byId.get(l.processId) ?? l) };
+    }, true);
+    requestAnimationFrame(() => {
+      document
+        .querySelector(`[data-lane-id="${laneId}"]`)
+        ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      focusLane(laneId);
+    });
+  };
+
+  const jumpToReadyLane = () => {
+    const ws = workspaceRef.current;
+    const ready = ws.lanes.filter((l) => attentionIdsRef.current.has(l.processId));
+    if (!ready.length) return;
+    const curTab = ws.tabs?.some((t) => t.id === ws.activeTabId)
+      ? ws.activeTabId
+      : ws.tabs?.[0]?.id ?? 'main';
+    const onCurTab = ready.filter((l) => (l.tabId || 'main') === curTab);
+    const pool = onCurTab.length ? onCurTab : ready;
+    const activeId = activeLaneRef.current;
+    const activeIdx = pool.findIndex((l) => l.processId === activeId);
+    const target = pool[(activeIdx + 1) % pool.length];
+
+    clearAttention(target.processId);
+    setMaximizedId(null);
+    activeLaneRef.current = target.processId;
+    const targetTab = target.tabId || 'main';
+    const size = canvasSizeRef.current;
+    if (target.collapsed || targetTab !== curTab) {
+      updateWorkspace((prev) => {
+        let nextLanes = prev.lanes;
+        if (target.collapsed) {
+          const onTargetTab = prev.lanes.filter((l) => (l.tabId || 'main') === targetTab);
+          if (prev.autoFit && size.width && size.height) {
+            const expanded = onTargetTab.map((l) =>
+              l.processId === target.processId ? { ...l, collapsed: false } : l,
+            );
+            const fitted = autoFitPanels(expanded, size.width, size.height, prev.columns);
+            const byId = new Map(fitted.map((l) => [l.processId, l]));
+            nextLanes = prev.lanes.map((l) => byId.get(l.processId) ?? l);
+          } else {
+            const expanded = toggleCollapseWithGravity(onTargetTab, target.processId, false);
+            const byId = new Map(expanded.map((l) => [l.processId, l]));
+            nextLanes = prev.lanes.map((l) => byId.get(l.processId) ?? l);
+          }
+        }
+        return { ...prev, activeTabId: targetTab, lanes: nextLanes };
+      }, true);
+    }
+    requestAnimationFrame(() => {
+      document
+        .querySelector(`[data-lane-id="${target.processId}"]`)
+        ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      focusLane(target.processId);
+    });
+  };
+  const jumpToReadyLaneRef = useRef(jumpToReadyLane);
+  jumpToReadyLaneRef.current = jumpToReadyLane;
+
+  const readyCount = useMemo(
+    () => workspace.lanes.filter((l) => attentionIds.has(l.processId)).length,
+    [workspace.lanes, attentionIds],
+  );
 
   const canvasDimensions = useMemo(() => {
     if (maximizedId !== null) return { width: '100%', height: '100%' };
@@ -1279,6 +1389,7 @@ export function App() {
           lanes={workspace.lanes}
           remotes={remotes}
           attentionIds={attentionIds}
+          workingIds={workingIds}
           notes={workspace.notes}
           tasks={workspace.tasks}
           homeDir={homeDir}
@@ -1393,6 +1504,15 @@ export function App() {
                   workspace.lanes.some(
                     (l) => (l.tabId || 'main') === t.id && attentionIds.has(l.processId),
                   );
+                const hasBgWorking =
+                  !isActive &&
+                  !hasBgAttention &&
+                  workspace.lanes.some(
+                    (l) =>
+                      (l.tabId || 'main') === t.id &&
+                      workingIds.has(l.processId) &&
+                      remotes.get(l.processId)?.running,
+                  );
                 if (renamingTabId === t.id) {
                   return (
                     <input
@@ -1426,6 +1546,7 @@ export function App() {
                     }}
                   >
                     {hasBgAttention && <span className="dot attention" />}
+                    {hasBgWorking && <span className="dot running working" />}
                     <span>{t.name}</span>
                     {tabs.length > 1 && (
                       <span
@@ -1465,6 +1586,18 @@ export function App() {
           </div>
 
           <div className="topbar-right">
+            {readyCount > 0 && (
+              <button
+                className="ready-jump-pill"
+                title="Jump to next Ready agent (Ctrl+Alt+R)"
+                onClick={jumpToReadyLane}
+              >
+                <span className="dot attention" />
+                <span>{readyCount} Ready</span>
+                <kbd>Ctrl+Alt+R</kbd>
+              </button>
+            )}
+
             <button
               className={`icon-btn${workspace.autoFit ? ' active' : ''}`}
               title="Auto-fit terminals to viewport"
@@ -1592,12 +1725,20 @@ export function App() {
               </div>
             )}
 
+            {snapGuides?.x != null && (
+              <div className="snap-guide-v" style={{ left: snapGuides.x }} aria-hidden="true" />
+            )}
+            {snapGuides?.y != null && (
+              <div className="snap-guide-h" style={{ top: snapGuides.y }} aria-hidden="true" />
+            )}
+
             {visibleLanes.map((lane) => {
               const remote = remotes.get(lane.processId);
               const isRunning = Boolean(remote?.running);
               const isMax = maximizedId === lane.processId;
               const isCollapsed = Boolean(lane.collapsed) && !isMax;
               const needsAttention = attentionIds.has(lane.processId);
+              const isWorking = isRunning && workingIds.has(lane.processId) && !needsAttention;
               const effectiveFontSize = lane.fontSize ?? workspace.settings.fontSize;
               const git = laneGit.get(lane.processId);
               const branchLabel = git?.branch
@@ -1629,7 +1770,18 @@ export function App() {
                 >
                   <header
                     className="lane-header"
-                    onPointerDown={(e) => beginPaneDrag(lane, e, false)}
+                    title={isCollapsed ? 'Double-click to expand · Alt+click to swap in column' : undefined}
+                    onPointerDown={(e) => {
+                      if (e.altKey && isCollapsed) return;
+                      beginPaneDrag(lane, e, false);
+                    }}
+                    onClick={(e) => {
+                      if (!e.altKey || !isCollapsed || (e.target as Element).closest('button')) {
+                        return;
+                      }
+                      e.preventDefault();
+                      swapCollapsedLane(lane.processId);
+                    }}
                     onDoubleClick={(e) => {
                       if ((e.target as Element).closest('button')) return;
                       if (isCollapsed) {
@@ -1641,8 +1793,8 @@ export function App() {
                   >
                     <span
                       className={`dot${isRunning ? ' running' : ''}${
-                        needsAttention ? ' attention' : ''
-                      }`}
+                        isWorking ? ' working' : ''
+                      }${needsAttention ? ' attention' : ''}`}
                     />
                     <strong
                       className="lane-title"
@@ -1656,6 +1808,11 @@ export function App() {
                     {needsAttention && (
                       <span className="lane-ready-pill" title="New output settled while unfocused">
                         Ready
+                      </span>
+                    )}
+                    {isCollapsed && isWorking && (
+                      <span className="lane-working-pill" title="Receiving live output">
+                        Working
                       </span>
                     )}
                     {lane.fontSize !== undefined && (
@@ -1699,7 +1856,11 @@ export function App() {
                     </button>
                     <button
                       className="icon-btn xs"
-                      title={isCollapsed ? 'Expand pane' : 'Collapse to header'}
+                      title={
+                        isCollapsed
+                          ? 'Expand pane (Ctrl+Alt+C · Alt+click header to swap)'
+                          : 'Collapse to header (Ctrl+Alt+C)'
+                      }
                       aria-label={isCollapsed ? `Expand ${lane.name}` : `Collapse ${lane.name}`}
                       onClick={() => toggleLaneCollapsed(lane.processId)}
                     >
@@ -1711,12 +1872,17 @@ export function App() {
                       aria-label={isMax ? 'Restore size' : 'Maximize pane'}
                       onClick={() => {
                         if (lane.collapsed) {
-                          updateWorkspace((prev) => ({
-                            ...prev,
-                            lanes: prev.lanes.map((l) =>
+                          updateWorkspace((prev) => {
+                            const uncollapsed = prev.lanes.map((l) =>
                               l.processId === lane.processId ? { ...l, collapsed: false } : l,
-                            ),
-                          }));
+                            );
+                            if (prev.autoFit) return { ...prev, lanes: uncollapsed };
+                            const laneTab = lane.tabId || 'main';
+                            const active = uncollapsed.filter((l) => (l.tabId || 'main') === laneTab);
+                            const pushed = expandPanelWithPushDown(active, lane.processId);
+                            const byId = new Map(pushed.map((l) => [l.processId, l]));
+                            return { ...prev, lanes: uncollapsed.map((l) => byId.get(l.processId) ?? l) };
+                          });
                         }
                         setMaximizedId((m) => (m === lane.processId ? null : lane.processId));
                       }}
@@ -1738,6 +1904,7 @@ export function App() {
                     lane={lane}
                     remote={remote}
                     connected={daemon.connected}
+                    collapsed={isCollapsed}
                     fontSize={effectiveFontSize}
                     defaultFontSize={workspace.settings.fontSize}
                     fontFamily={workspace.settings.fontFamily}
@@ -1751,6 +1918,7 @@ export function App() {
                     onRefreshDisplay={handleRefreshDisplay}
                     onFocusChange={handleTerminalFocusChange}
                     onAttention={markAttention}
+                    onWorkingChange={handleWorkingChange}
                     onChangeFontSize={handleLaneFontSize}
                     onDuplicate={handleDuplicateLane}
                   />

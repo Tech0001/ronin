@@ -25,6 +25,8 @@ export function terminalShortcut(
     if (key === 'f') return 'find';
     if (
       key === 'm' ||
+      key === 'c' ||
+      key === 'r' ||
       key === 'arrowleft' ||
       key === 'arrowright' ||
       key === 'arrowup' ||

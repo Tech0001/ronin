@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import type { IBuffer } from '@xterm/xterm';
 import {
+  applyUpwardGravity,
   arrangeTerminalPanels,
   autoFitPanels,
   COLLAPSED_PANE_HEIGHT,
   dropTerminalPanel,
+  snapMovePanel,
+  snapResizePanel,
+  swapCollapsedInColumn,
+  toggleCollapseWithGravity,
 } from './terminalLayout';
 import { terminalLinkMode, terminalLinks } from './terminalLinks';
 import { quoteTerminalPaths, shortenHome, terminalDropPaths, TERMINAL_PATHS_MIME } from './terminalFiles';
@@ -88,6 +93,146 @@ describe('terminalLayout', () => {
     expect(arranged[1].x).toBe(418);
     expect(arranged[0].y).toBe(10);
     expect(arranged[1].y).toBe(10);
+  });
+
+  it('applies top-gravity on collapse without forcing mismatched widths', () => {
+    // Mirrors Capella (500), Deneb (300), Ledger (700) over Cygnus (500), Altair (450), Nova (550).
+    const layout = [
+      { processId: 1, x: 10, y: 10, width: 500, height: 480, collapsed: false }, // Capella
+      { processId: 2, x: 518, y: 10, width: 300, height: 480, collapsed: false }, // Deneb
+      { processId: 3, x: 826, y: 10, width: 700, height: 480, collapsed: false }, // Ledger
+      { processId: 4, x: 10, y: 498, width: 500, height: 480, collapsed: false }, // Cygnus
+      { processId: 5, x: 518, y: 498, width: 450, height: 480, collapsed: false }, // Altair (overlaps Ledger by 150px)
+      { processId: 6, x: 976, y: 498, width: 550, height: 480, collapsed: false }, // Nova (narrower, purely under Ledger)
+    ];
+
+    // Collapse Deneb: Altair intentionally spans under Ledger, so Altair stays put & keeps its 450px width.
+    const collapseDeneb = toggleCollapseWithGravity(layout, 2, true);
+    const altairAfterDeneb = collapseDeneb.find((p) => p.processId === 5)!;
+    expect(altairAfterDeneb.y).toBe(498);
+    expect(altairAfterDeneb.width).toBe(450);
+
+    // Collapse Capella: Cygnus slides straight up under Capella's 34px header.
+    const collapseCapella = toggleCollapseWithGravity(layout, 1, true);
+    const cygnusAfterCapella = collapseCapella.find((p) => p.processId === 4)!;
+    expect(cygnusAfterCapella.y).toBe(10 + COLLAPSED_PANE_HEIGHT + 8);
+    expect(cygnusAfterCapella.width).toBe(500);
+    expect(collapseCapella.find((p) => p.processId === 5)!.y).toBe(498);
+
+    // Collapse Ledger: Nova slides up keeping its own width; Altair stays below Deneb.
+    const collapseLedger = toggleCollapseWithGravity(layout, 3, true);
+    const novaAfterLedger = collapseLedger.find((p) => p.processId === 6)!;
+    expect(novaAfterLedger.y).toBe(10 + COLLAPSED_PANE_HEIGHT + 8);
+    expect(novaAfterLedger.x).toBe(976);
+    expect(novaAfterLedger.width).toBe(550);
+    expect(collapseLedger.find((p) => p.processId === 5)!.y).toBe(498);
+
+    // Collapse BOTH Deneb and Ledger: now Altair and Nova both rise cleanly.
+    const collapseBoth = toggleCollapseWithGravity(collapseLedger, 2, true);
+    expect(collapseBoth.find((p) => p.processId === 5)!.y).toBe(10 + COLLAPSED_PANE_HEIGHT + 8);
+    expect(collapseBoth.find((p) => p.processId === 6)!.y).toBe(10 + COLLAPSED_PANE_HEIGHT + 8);
+
+    // Expand Capella back open: Cygnus pushes cleanly back down to y = 498.
+    const expandCapella = toggleCollapseWithGravity(collapseCapella, 1, false);
+    expect(expandCapella.find((p) => p.processId === 4)!.y).toBe(498);
+  });
+
+  it('uses small horizontal grace (<=24px) to pull slightly oversized panes up between neighbors', () => {
+    // Middle pane (id 4) is 12px too wide to fit between left (1) and right (3) when top-middle (2) collapses.
+    const layout = [
+      { processId: 1, x: 10, y: 10, width: 400, height: 480, collapsed: false },
+      { processId: 2, x: 418, y: 10, width: 400, height: 480, collapsed: false },
+      { processId: 3, x: 826, y: 10, width: 400, height: 480, collapsed: false },
+      { processId: 4, x: 412, y: 498, width: 412, height: 480, collapsed: false }, // overhangs left by 6px, right by 6px
+    ];
+    const after = toggleCollapseWithGravity(layout, 2, true);
+    const middle = after.find((p) => p.processId === 4)!;
+    expect(middle.y).toBe(10 + COLLAPSED_PANE_HEIGHT + 8);
+    expect(middle.x).toBe(418);
+    expect(middle.width).toBe(400);
+
+    // Overhang larger than grace (>24px) must NOT be shrunk or pulled up.
+    const tooWide = layout.map((p) =>
+      p.processId === 4 ? { ...p, x: 418, width: 440 } : p,
+    );
+    const blocked = toggleCollapseWithGravity(tooWide, 2, true);
+    const stayed = blocked.find((p) => p.processId === 4)!;
+    expect(stayed.y).toBe(498);
+    expect(stayed.width).toBe(440);
+  });
+
+  it('cascades multiple collapsed headers and rows cleanly for dense workspaces', () => {
+    const column = [
+      { processId: 1, x: 10, y: 10, width: 500, height: 400, collapsed: false },
+      { processId: 2, x: 10, y: 418, width: 500, height: 400, collapsed: false },
+      { processId: 3, x: 10, y: 826, width: 500, height: 400, collapsed: false },
+    ];
+    const step1 = toggleCollapseWithGravity(column, 1, true);
+    expect(step1.find((p) => p.processId === 2)!.y).toBe(52);
+    expect(step1.find((p) => p.processId === 3)!.y).toBe(460);
+
+    const step2 = toggleCollapseWithGravity(step1, 2, true);
+    expect(step2.find((p) => p.processId === 2)!.y).toBe(52);
+    expect(step2.find((p) => p.processId === 3)!.y).toBe(94);
+
+    // Removing top panel pulls remaining ones up to PADDING.
+    const afterRemove = applyUpwardGravity(step2.filter((p) => p.processId !== 1));
+    expect(afterRemove.find((p) => p.processId === 2)!.y).toBe(10);
+    expect(afterRemove.find((p) => p.processId === 3)!.y).toBe(52);
+  });
+
+  it('snaps pane edges magnetically during resize and move unless Alt disables snap', () => {
+    const capella = { processId: 1, x: 10, y: 10, width: 500, height: 480 };
+    const deneb = { processId: 2, x: 518, y: 10, width: 300, height: 480 };
+    const cygnus = { processId: 4, x: 10, y: 498, width: 460, height: 440 };
+
+    // Resizing Cygnus to 506px (6px past Capella's right edge of 510) snaps cleanly to 500px.
+    const snapped = snapResizePanel(cygnus, 506, 440, [capella, deneb]);
+    expect(snapped.panel.width).toBe(500);
+    expect(snapped.guides.x).toBe(510);
+
+    // Disabling snap (Alt held) keeps the raw width.
+    const unsnapped = snapResizePanel(cygnus, 506, 440, [capella, deneb], { snap: false });
+    expect(unsnapped.panel.width).toBe(506);
+    expect(unsnapped.guides.x).toBeNull();
+
+    // Moving a pane near Capella's left edge and bottom+GAP snaps both axes.
+    const moved = snapMovePanel(cygnus, 16, 493, [capella, deneb]);
+    expect(moved.panel.x).toBe(10);
+    expect(moved.panel.y).toBe(498);
+    expect(moved.guides.x).toBe(10);
+    expect(moved.guides.y).toBe(490);
+  });
+
+  it('swaps a collapsed pane with the open pane in its column without touching neighbors', () => {
+    // Capella collapsed above open Cygnus; Ledger collapsed above open Nova while Altair spans Deneb+Ledger.
+    const layout = [
+      { processId: 1, x: 10, y: 10, width: 500, height: 480, collapsed: true }, // Capella
+      { processId: 2, x: 518, y: 10, width: 300, height: 480, collapsed: false }, // Deneb
+      { processId: 3, x: 826, y: 10, width: 700, height: 480, collapsed: true }, // Ledger
+      { processId: 4, x: 10, y: 52, width: 500, height: 480, collapsed: false }, // Cygnus (slid up under Capella)
+      { processId: 5, x: 518, y: 498, width: 450, height: 480, collapsed: false }, // Altair (only 150px under Ledger)
+      { processId: 6, x: 976, y: 52, width: 550, height: 480, collapsed: false }, // Nova (550px under Ledger)
+    ];
+
+    // Alt+click Capella: expands Capella, collapses Cygnus below it, leaves other columns untouched.
+    const swapCapella = swapCollapsedInColumn(layout, 1);
+    expect(swapCapella.find((p) => p.processId === 1)!.collapsed).toBe(false);
+    expect(swapCapella.find((p) => p.processId === 4)!.collapsed).toBe(true);
+    expect(swapCapella.find((p) => p.processId === 4)!.y).toBe(498);
+
+    // Alt+click Cygnus (now collapsed below open Capella): collapses Capella and pulls Cygnus back up!
+    const swapBack = swapCollapsedInColumn(swapCapella, 4);
+    expect(swapBack.find((p) => p.processId === 1)!.collapsed).toBe(true);
+    expect(swapBack.find((p) => p.processId === 4)!.collapsed).toBe(false);
+    expect(swapBack.find((p) => p.processId === 4)!.y).toBe(52);
+
+    // Alt+click Ledger: swaps with Nova (its column peer) and leaves Altair open.
+    const swapLedger = swapCollapsedInColumn(layout, 3);
+    expect(swapLedger.find((p) => p.processId === 3)!.collapsed).toBe(false);
+    expect(swapLedger.find((p) => p.processId === 6)!.collapsed).toBe(true);
+    expect(swapLedger.find((p) => p.processId === 6)!.y).toBe(498);
+    expect(swapLedger.find((p) => p.processId === 5)!.collapsed).toBe(false);
   });
 });
 
@@ -191,6 +336,18 @@ describe('terminalFiles & shortcuts', () => {
     expect(
       terminalShortcut(
         { key: '3', shiftKey: false, ctrlKey: true, metaKey: false, altKey: true },
+        false,
+      ),
+    ).toBe('paneNav');
+    expect(
+      terminalShortcut(
+        { key: 'c', shiftKey: false, ctrlKey: true, metaKey: false, altKey: true },
+        false,
+      ),
+    ).toBe('paneNav');
+    expect(
+      terminalShortcut(
+        { key: 'r', shiftKey: false, ctrlKey: true, metaKey: false, altKey: true },
         false,
       ),
     ).toBe('paneNav');

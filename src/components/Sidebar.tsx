@@ -282,6 +282,7 @@ export function Sidebar({
   lanes,
   remotes,
   attentionIds,
+  workingIds,
   notes,
   tasks,
   homeDir,
@@ -312,6 +313,7 @@ export function Sidebar({
   lanes: Lane[];
   remotes: Map<number, RemoteTerminal>;
   attentionIds: Set<number>;
+  workingIds: Set<number>;
   notes: string;
   tasks: TaskItem[];
   homeDir: string;
@@ -612,6 +614,7 @@ export function Sidebar({
                     const remote = remotes.get(lane.processId);
                     const isRunning = Boolean(remote?.running);
                     const needsAttention = attentionIds.has(lane.processId);
+                    const isWorking = isRunning && workingIds.has(lane.processId) && !needsAttention;
                     return (
                       <div key={lane.processId} className="lane-list-row">
                         <button
@@ -621,8 +624,8 @@ export function Sidebar({
                         >
                           <span
                             className={`dot${isRunning ? ' running' : ''}${
-                              needsAttention ? ' attention' : ''
-                            }`}
+                              isWorking ? ' working' : ''
+                            }${needsAttention ? ' attention' : ''}`}
                           />
                           <span className="lane-list-name">{lane.name}</span>
                           {tabs.length > 1 && (
@@ -631,7 +634,8 @@ export function Sidebar({
                             </span>
                           )}
                           {needsAttention && <span className="pill accent-soft">Ready</span>}
-                          {!needsAttention && remote?.agent && (
+                          {isWorking && <span className="pill working-soft">Working</span>}
+                          {!needsAttention && !isWorking && remote?.agent && (
                             <span className="pill subtle">{remote.agent}</span>
                           )}
                         </button>

@@ -164,6 +164,11 @@ textarea:focus-visible {
   color: var(--fg-bright);
 }
 
+.pill.working-soft {
+  background: color-mix(in srgb, var(--ansi-green) 18%, transparent);
+  color: var(--ansi-green);
+}
+
 .dot {
   width: 7px;
   height: 7px;
@@ -177,6 +182,22 @@ textarea:focus-visible {
   background: var(--ansi-green);
   opacity: 1;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--ansi-green) 24%, transparent);
+}
+
+.dot.running.working {
+  animation: ronin-working-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes ronin-working-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ansi-green) 24%, transparent);
+  }
+  50% {
+    opacity: 0.45;
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--ansi-green) 42%, transparent);
+  }
 }
 
 .dot.attention {
@@ -1085,6 +1106,23 @@ kbd {
   color: var(--fg-soft);
 }
 
+.ready-jump-pill {
+  height: 26px;
+  padding: 0 7px 0 9px;
+  gap: 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg));
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg-bright);
+}
+
+.ready-jump-pill:hover {
+  background: color-mix(in srgb, var(--accent) 26%, var(--bg));
+  border-color: var(--accent);
+}
+
 .connection-banner {
   padding: 6px 14px;
   font-size: 12px;
@@ -1109,6 +1147,28 @@ kbd {
   min-width: 100%;
   min-height: 100%;
   background: var(--bg-dark);
+}
+
+.snap-guide-v,
+.snap-guide-h {
+  position: absolute;
+  pointer-events: none;
+  z-index: 40;
+  opacity: 0.72;
+}
+
+.snap-guide-v {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  border-left: 1px dashed var(--accent);
+}
+
+.snap-guide-h {
+  left: 0;
+  right: 0;
+  height: 1px;
+  border-top: 1px dashed var(--accent);
 }
 
 .empty-state {
@@ -1195,6 +1255,18 @@ kbd {
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 24%, transparent);
   color: var(--fg-bright);
+  flex-shrink: 0;
+}
+
+.lane-working-pill {
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ansi-green) 18%, transparent);
+  color: var(--ansi-green);
   flex-shrink: 0;
 }
 
