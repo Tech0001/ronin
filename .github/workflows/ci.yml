@@ -20,7 +20,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             name: Linux (x64)
-          - os: macos-latest
+          - os: macos-15
             name: macOS (arm64)
           - os: windows-latest
             name: Windows (x64)
