@@ -55,3 +55,23 @@ export function terminalShortcut(
   if (clipboard && key === 'v') return 'paste';
   return null;
 }
+
+const MAX_OSC52_BASE64_LEN = 4 * 1024 * 1024;
+
+/** Decode a write-only OSC 52 clipboard payload (`<target>;<base64>`). Returns null for queries (`?`) or invalid data. */
+export function decodeOsc52Clipboard(payload: string): string | null {
+  const sep = payload.indexOf(';');
+  if (sep < 0) return null;
+  const b64 = payload.slice(sep + 1).trim();
+  if (!b64 || b64 === '?' || b64.length > MAX_OSC52_BASE64_LEN) return null;
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  } catch {
+    return null;
+  }
+}

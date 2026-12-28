@@ -13,7 +13,7 @@ import {
 } from './terminalLayout';
 import { terminalLinkMode, terminalLinks } from './terminalLinks';
 import { quoteTerminalPaths, shortenHome, terminalDropPaths, TERMINAL_PATHS_MIME } from './terminalFiles';
-import { terminalShortcut } from './terminalShortcuts';
+import { decodeOsc52Clipboard, terminalShortcut } from './terminalShortcuts';
 import { renderMarkdownDocument, tokenizeCodeLine } from './highlight';
 
 function mockBuffer(rows: { text: string; wrapped?: boolean }[], cols: number): IBuffer {
@@ -351,6 +351,14 @@ describe('terminalFiles & shortcuts', () => {
         false,
       ),
     ).toBe('paneNav');
+  });
+
+  it('decodes write-only OSC 52 clipboard payloads and ignores read queries', () => {
+    expect(decodeOsc52Clipboard('c;aGVsbG8gd29ybGQ=')).toBe('hello world');
+    expect(decodeOsc52Clipboard('c;5rWq')).toBe('浪');
+    expect(decodeOsc52Clipboard('c;?')).toBeNull();
+    expect(decodeOsc52Clipboard('c;')).toBeNull();
+    expect(decodeOsc52Clipboard('invalid')).toBeNull();
   });
 
   it('tokenizes rust keywords and comments', () => {

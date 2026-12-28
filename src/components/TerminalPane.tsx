@@ -12,6 +12,7 @@ import {
   terminalDropPaths,
 } from '../lib/terminalFiles';
 import {
+  decodeOsc52Clipboard,
   ESCAPE_SEQUENCE,
   SHIFT_ENTER_SEQUENCE,
   terminalShortcut,
@@ -373,6 +374,16 @@ export const TerminalPane = React.memo(function TerminalPane({
     const queue: RenderItem[] = [];
     let replaying = false;
     let disposed = false;
+
+    const osc52Sub = term.parser.registerOscHandler(52, (payload) => {
+      // Never overwrite the clipboard from historical replay data; only honor live TUI copy writes.
+      if (disposed || replaying || !attachedRef.current) return true;
+      const text = decodeOsc52Clipboard(payload);
+      if (text) {
+        void api.terminalCopy(lane.processId, text, cwdRef.current).catch(() => {});
+      }
+      return true;
+    });
     let outputTail = '';
     let bgBuffer = '';
     let bgTimer: ReturnType<typeof setTimeout> | null = null;
@@ -575,6 +586,7 @@ export const TerminalPane = React.memo(function TerminalPane({
       host.removeEventListener('wheel', onWheel);
       searchResSub.dispose();
       bellSub.dispose();
+      osc52Sub.dispose();
       inputSub.dispose();
       resizeSub.dispose();
       linkSub.dispose();
