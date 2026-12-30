@@ -43,6 +43,19 @@ Ronin watches `~/.local/state/omarchy/current/theme/colors.toml` and updates UI 
 | :---: | :---: |
 | <img src="assets/screenshot-sakura.jpg" alt="Ronin with Sakura Mochi theme"> | <img src="assets/screenshot-catppuccin.jpg" alt="Ronin with Catppuccin theme"> |
 
+## Live agent status
+
+On macOS and Linux, open **Settings → Agents** and choose **Install hooks** for
+each client you use. Ronin bundles the helper and installs it in
+`~/.local/bin/agent-status` (requires Python 3.8+). Setup merges the user hook
+files and backs up changed files next to the originals. **Recheck** inspects the
+files without writing. **Repair hooks** restores missing entries or updates the helper.
+
+Restart the client. In Codex open `/hooks` and review the `agent-status` commands.
+Configured files alone do not establish trust. Start a turn and check the
+sidebar or run `~/.local/bin/agent-status`. The Ledger switch controls only
+Antigravity status summaries for Ledger. Leave it off if you only want the dots.
+
 ## Shortcuts
 
 | Action | Shortcut |

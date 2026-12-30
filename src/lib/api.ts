@@ -21,6 +21,8 @@ export const api = {
   saveWorkspace: (workspace: WorkspaceState) => invoke<void>('workspace_save', { workspace }),
   getTheme: () => invoke<ThemePalette>('theme_get'),
   agentStatusList: () => invoke<AgentHookStatus[]>('agent_status_list'),
+  agentHooks: (tool: string | null = null) =>
+    invoke<Record<string, string>>('agent_hooks', { tool }),
   getLedgerHook: () => invoke<boolean>('ledger_hook_get'),
   setLedgerHook: (enabled: boolean) => invoke<boolean>('ledger_hook_set', { enabled }),
 

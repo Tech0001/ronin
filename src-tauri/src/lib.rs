@@ -202,6 +202,13 @@ async fn agent_status_list() -> Result<Vec<AgentHookStatus>, String> {
 }
 
 #[tauri::command]
+async fn agent_hooks(tool: Option<String>) -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(move || agent_status::configure_hooks(tool))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
 async fn ledger_hook_get() -> Result<bool, String> {
     tokio::task::spawn_blocking(get_ledger_hook_enabled)
         .await
@@ -685,6 +692,7 @@ pub fn run() {
             workspace_save,
             theme_get,
             agent_status_list,
+            agent_hooks,
             ledger_hook_get,
             ledger_hook_set,
             daemon_status,

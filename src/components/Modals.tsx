@@ -313,6 +313,77 @@ function ToggleSwitch({
   );
 }
 
+function AgentHookSetup({ count }: { count: number }) {
+  const [status, setStatus] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState('');
+  const [updated, setUpdated] = useState('');
+
+  async function inspect(tool: string | null = null) {
+    setBusy(true);
+    setError('');
+    setUpdated('');
+    try {
+      const next = await api.agentHooks(tool);
+      setStatus(next);
+      if (tool && next[tool] === 'installed') setUpdated(tool);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => { void inspect(); }, []);
+  const configured = Object.values(status).includes('installed');
+  const clients = [
+    ['codex', 'Codex', '~/.codex/hooks.json'],
+    ['claude', 'Claude Code', '~/.claude/settings.json'],
+    ['agy', 'Antigravity', '~/.gemini/config/hooks.json'],
+  ];
+
+  return (
+    <div className="settings-card">
+      <div className="setting-item">
+        <div className="setting-copy">
+          <strong>Live hook status</strong>
+          <small role="status">
+            {error || (count ? `${count} agent${count === 1 ? '' : 's'} reporting via hooks`
+              : busy ? 'Checking hook files…'
+              : configured ? 'Waiting for an agent turn. Restart the client after installing hooks.'
+              : 'Hooks not installed. Choose a client below to enable sidebar updates.')}
+          </small>
+        </div>
+        <button disabled={busy} onClick={() => void inspect()}>Recheck</button>
+      </div>
+      {clients.map(([id, name, file]) => {
+        const value = status[id];
+        if (!value) return null;
+        const installed = value === 'installed';
+        const canInstall = value === 'missing' || value === 'repair';
+        return (
+          <div className="setting-item" key={id}>
+            <div className="setting-copy">
+              <strong>{name}</strong>
+              <small>{installed ? 'Configured' : canInstall ? 'Setup needed' : value}</small>
+              {canInstall && <small>{file}</small>}
+              {updated === id && <small>Restart {name} to reload hooks.</small>}
+              {installed && id === 'codex' && (
+                <small>Open /hooks in Codex to review and trust the Ronin commands.</small>
+              )}
+            </div>
+            {canInstall && (
+              <button className="btn-accent" disabled={busy} onClick={() => void inspect(id)}>
+                {value === 'repair' ? 'Repair hooks' : 'Install hooks'}
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function SettingsModal({
   version,
   settings,
@@ -597,15 +668,17 @@ export function SettingsModal({
               <div className="settings-pane">
                 <div className="settings-pane-head">
                   <h3>Agents</h3>
-                  <p>Ground-truth lifecycle hooks for Codex, Antigravity, and Claude Code.</p>
+                  <p>Install the local agent-status helper and add hooks to each client you use. Existing settings are backed up.</p>
                 </div>
+
+                <AgentHookSetup count={hookTrackedCount} />
 
                 <div className="settings-card">
                   <div className="setting-item">
                     <div className="setting-copy">
                       <strong>Auto-inject status into Ledger</strong>
                       <small>
-                        Adds live Working / Waiting / Done status on Ledger’s turns
+                        Shares status on Ledger’s Antigravity turns. Sidebar updates work independently.
                       </small>
                     </div>
                     <ToggleSwitch
@@ -613,20 +686,6 @@ export function SettingsModal({
                       label="Auto-inject status into Ledger"
                       onChange={onToggleLedgerHook}
                     />
-                  </div>
-
-                  <div className="setting-item">
-                    <div className="setting-copy">
-                      <strong>Live hook status</strong>
-                      <small>
-                        {hookTrackedCount > 0
-                          ? `${hookTrackedCount} agent${hookTrackedCount === 1 ? '' : 's'} reporting directly via hooks`
-                          : 'Waiting for an agent turn (Codex / Antigravity / Claude)'}
-                      </small>
-                    </div>
-                    <span className={`pill ${hookTrackedCount > 0 ? 'working-soft' : 'subtle'}`}>
-                      {hookTrackedCount > 0 ? `${hookTrackedCount} active` : 'Idle'}
-                    </span>
                   </div>
                 </div>
 
