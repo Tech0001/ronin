@@ -3,7 +3,7 @@
 Ground-truth agent lifecycle status tracker for Ronin & Ledger.
 
 Reads hook events from Codex, Antigravity (agy), and Claude Code and writes
-atomic per-agent JSON status files into ${XDG_RUNTIME_DIR:-/tmp}/ronin-agent-status/.
+atomic per-agent JSON status files into Ronin’s per-user runtime directory.
 Also provides:
   - `agent-status`                  : formatted live table of agents
   - `agent-status --json`           : JSON array of live agent statuses
@@ -16,13 +16,22 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 HOME = pathlib.Path.home()
-RUNTIME_DIR = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "ronin-agent-status"
-CONFIG_DIR = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or (HOME / ".config")) / "ronin"
+if sys.platform == "darwin":
+    # Match Ronin even when the CLI inherits a project-specific TMPDIR.
+    runtime = subprocess.check_output(
+        ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], text=True
+    ).strip()
+    CONFIG_DIR = HOME / "Library/Application Support/ronin"
+else:
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    CONFIG_DIR = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or (HOME / ".config")) / "ronin"
+RUNTIME_DIR = pathlib.Path(runtime) / "ronin-agent-status"
 LEDGER_TOGGLE_FILE = CONFIG_DIR / "ledger-status-hook"
 ORRERY_HOSTS_DIR = HOME / ".orrery" / "session-hosts"
 
@@ -46,7 +55,20 @@ def slugify(name: str) -> str:
 
 
 def read_proc_stat(pid: int) -> Optional[Tuple[int, str, str]]:
-    """Return (ppid, comm, start_ticks) for Linux PID, or None if not running."""
+    """Return parent, executable name and a PID-reuse guard matching Orrery."""
+    if sys.platform == "darwin":
+        if pid <= 0:
+            return None
+        try:
+            # Orrery records lstart in UTC. Preserve the padded day of month.
+            row = subprocess.check_output(
+                ["/bin/ps", "-ww", "-p", str(pid), "-o", "ppid=,lstart=,comm="],
+                env={"LC_ALL": "C", "TZ": "UTC"}, stderr=subprocess.DEVNULL, text=True,
+            )
+            parent, tail = row.split(None, 1)
+            return int(parent), os.path.basename(tail[24:].strip()), tail[:24]
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            return None
     try:
         raw = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -68,6 +90,8 @@ def read_proc_stat(pid: int) -> Optional[Tuple[int, str, str]]:
 
 
 def read_proc_env_var(pid: int, var_name: str) -> Optional[str]:
+    if sys.platform == "darwin":
+        return None  # Use inherited ORRERY_AGENT, never scrape other environments.
     prefix = f"{var_name}=".encode("utf-8")
     try:
         raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
@@ -474,7 +498,8 @@ def handle_hook(tool: str, event: str) -> int:
         status_path = ensure_runtime_dir() / f"{slugify(agent_name)}.json"
         if event == "SessionEnd":
             try:
-                status_path.unlink(missing_ok=True)
+                if (read_json_safe(status_path) or {}).get("pid") == root_pid:
+                    status_path.unlink(missing_ok=True)
             except OSError:
                 pass
         else:

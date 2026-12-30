@@ -31,6 +31,22 @@ pub struct AgentHookStatus {
 }
 
 pub fn status_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            std::process::Command::new("/usr/bin/getconf")
+                .arg("DARWIN_USER_TEMP_DIR")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+                .filter(|dir| dir.is_absolute())
+                .unwrap_or_else(std::env::temp_dir)
+                .join("ronin-agent-status")
+        })
+        .clone()
+    }
     #[cfg(target_os = "linux")]
     {
         if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
@@ -40,7 +56,58 @@ pub fn status_dir() -> PathBuf {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from("/tmp/ronin-agent-status")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     std::env::temp_dir().join("ronin-agent-status")
+}
+
+/// No arbitrary paths or commands cross the webview boundary. Empty selection
+/// inspects configuration only. Trust decisions stay in the client.
+pub fn configure_hooks(tool: Option<String>) -> Result<serde_json::Value, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return Err("Live hook setup supports macOS and Linux.".into());
+    }
+    let tool = tool.as_deref().unwrap_or("");
+    if !matches!(tool, "" | "codex" | "agy" | "claude") {
+        return Err("Unknown hook client".into());
+    }
+    let python = if cfg!(target_os = "macos") {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let mut child = Command::new(python)
+        .args([
+            "-I",
+            "-c",
+            include_str!("../../scripts/install-agent-hooks.py"),
+            tool,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Python 3.8+ is required: {e}"))?;
+    let sent = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(include_bytes!("../../scripts/agent-status"));
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or("Check Python 3.8+")
+            .into());
+    }
+    sent.map_err(|e| e.to_string())?;
+    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
 
 pub fn ledger_hook_toggle_path() -> PathBuf {
@@ -79,7 +146,7 @@ fn read_proc_start_ticks(pid: u32) -> Option<String> {
 }
 
 fn is_pid_alive(pid: u32, expected_start: &str) -> bool {
-    if pid == 0 {
+    if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -88,6 +155,18 @@ fn is_pid_alive(pid: u32, expected_start: &str) -> bool {
             Some(actual) => expected_start.is_empty() || actual == expected_start,
             None => false,
         }
+    }
+    #[cfg(target_os = "macos")]
+    if !expected_start.is_empty() {
+        return std::process::Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .is_ok_and(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).trim() == expected_start
+            });
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
@@ -126,7 +205,7 @@ pub fn read_agent_statuses_from(dir: &std::path::Path) -> Vec<AgentHookStatus> {
         }
         statuses.push(rec);
     }
-    statuses.sort_by(|a, b| a.agent.to_lowercase().cmp(&b.agent.to_lowercase()));
+    statuses.sort_by_key(|a| a.agent.to_lowercase());
     statuses
 }
 
@@ -193,6 +272,65 @@ pub fn watch_agent_statuses(app: AppHandle) -> Option<RecommendedWatcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn bundled_install_is_idempotent_and_hook_reaches_reader() {
+        use std::process::Command;
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let python = if cfg!(target_os = "macos") {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let config = home.join(".codex/hooks.json");
+        for _ in 0..2 {
+            let result = Command::new(python)
+                .args([
+                    "-I",
+                    "-c",
+                    include_str!("../../scripts/install-agent-hooks.py"),
+                    "codex",
+                ])
+                .env("HOME", &home)
+                .env_remove("CODEX_HOME")
+                .stdin(
+                    std::fs::File::open(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../scripts/agent-status"
+                    ))
+                    .unwrap(),
+                )
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result.stderr);
+            let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(response["codex"], "installed");
+        }
+        let hooks: serde_json::Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+        let agent = uuid::Uuid::new_v4().to_string();
+        for (event, state) in [
+            ("UserPromptSubmit", Some("working")),
+            ("PermissionRequest", Some("waiting")),
+            ("Stop", Some("done")),
+            ("SessionEnd", None),
+        ] {
+            let groups = hooks["hooks"][event].as_array().unwrap();
+            assert_eq!(groups.len(), 1);
+            let command = groups[0]["hooks"][0]["command"].as_str().unwrap();
+            let result = Command::new("/bin/sh")
+                .args(["-c", &format!("exec {command}")])
+                .env("HOME", &home)
+                .env("ORRERY_AGENT", &agent)
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            let statuses = read_agent_statuses();
+            let rec = statuses.iter().find(|r| r.agent == agent);
+            assert_eq!(rec.map(|r| r.state.as_str()), state);
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn reads_live_status_and_skips_dead_pid() {
