@@ -1,9 +1,14 @@
+pub mod agent_status;
 pub mod daemon_client;
 pub mod files;
 pub mod rex_client;
 pub mod state;
 pub mod theme;
 
+use crate::agent_status::{
+    get_ledger_hook_enabled, read_agent_statuses, set_ledger_hook_enabled, watch_agent_statuses,
+    AgentHookStatus,
+};
 use crate::daemon_client::DaemonClient;
 use crate::rex_client::RexClient;
 use crate::files::{
@@ -27,6 +32,7 @@ struct AppState {
     rex: RexClient,
     workspace: Mutex<WorkspaceState>,
     _theme_watcher: Mutex<Option<RecommendedWatcher>>,
+    _status_watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
 impl AppState {
@@ -186,6 +192,27 @@ async fn workspace_save(
         let _ = app.emit("daemon:state", terminals);
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn agent_status_list() -> Result<Vec<AgentHookStatus>, String> {
+    tokio::task::spawn_blocking(read_agent_statuses)
+        .await
+        .map_err(|e| format!("Task join error: {e}"))
+}
+
+#[tauri::command]
+async fn ledger_hook_get() -> Result<bool, String> {
+    tokio::task::spawn_blocking(get_ledger_hook_enabled)
+        .await
+        .map_err(|e| format!("Task join error: {e}"))
+}
+
+#[tauri::command]
+async fn ledger_hook_set(enabled: bool) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || set_ledger_hook_enabled(enabled))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -579,6 +606,7 @@ pub fn run() {
             let daemon = DaemonClient::new(handle.clone());
             let rex = RexClient::new(handle.clone());
             let watcher = watch_omarchy_theme(handle.clone());
+            let status_watcher = watch_agent_statuses(handle.clone());
             let workspace = load_state();
             let use_rex = workspace
                 .settings
@@ -592,6 +620,7 @@ pub fn run() {
                 rex,
                 workspace: Mutex::new(workspace),
                 _theme_watcher: Mutex::new(watcher),
+                _status_watcher: Mutex::new(status_watcher),
             });
 
             if let Some(main_win) = app.get_webview_window("main") {
@@ -655,6 +684,9 @@ pub fn run() {
             app_bootstrap,
             workspace_save,
             theme_get,
+            agent_status_list,
+            ledger_hook_get,
+            ledger_hook_set,
             daemon_status,
             daemon_list,
             daemon_stop_all,

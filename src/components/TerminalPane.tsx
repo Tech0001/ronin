@@ -41,6 +41,7 @@ export const TerminalPane = React.memo(function TerminalPane({
   remote,
   connected,
   collapsed,
+  hookTracked,
   fontSize,
   defaultFontSize,
   fontFamily,
@@ -62,6 +63,7 @@ export const TerminalPane = React.memo(function TerminalPane({
   remote?: RemoteTerminal;
   connected: boolean;
   collapsed?: boolean;
+  hookTracked?: boolean;
   fontSize: number;
   defaultFontSize: number;
   fontFamily: string;
@@ -116,6 +118,8 @@ export const TerminalPane = React.memo(function TerminalPane({
   onAttentionRef.current = onAttention;
   const onWorkingRef = useRef(onWorkingChange);
   onWorkingRef.current = onWorkingChange;
+  const hookTrackedRef = useRef(Boolean(hookTracked));
+  hookTrackedRef.current = Boolean(hookTracked);
   const onChangeFontSizeRef = useRef(onChangeFontSize);
   onChangeFontSizeRef.current = onChangeFontSize;
   const themeRef = useRef(theme);
@@ -506,7 +510,8 @@ export const TerminalPane = React.memo(function TerminalPane({
 
       // Detect live streaming & settled output on unfocused/collapsed panes so headers show
       // Working while output flows and Ready once it settles, with zero regex work after thresholds.
-      if (attachedRef.current && !focusedRef.current && Date.now() >= quietUntil) {
+      // When hook-backed ground truth is active for this lane, skip PTY heuristics to prevent false badges.
+      if (attachedRef.current && !focusedRef.current && !hookTrackedRef.current && Date.now() >= quietUntil) {
         let sawVisible = workingSent;
         if (!workingSent || (!attentionSent && unfocusedVisibleChars < 48)) {
           const sample = ev.data.length > 512 ? ev.data.slice(0, 512) : ev.data;

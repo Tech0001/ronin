@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type {
+  AgentHookStatus,
   CanvasTab,
   DirEntryItem,
   Lane,
@@ -283,6 +284,7 @@ export function Sidebar({
   remotes,
   attentionIds,
   workingIds,
+  laneHookStatuses,
   notes,
   tasks,
   homeDir,
@@ -314,6 +316,7 @@ export function Sidebar({
   remotes: Map<number, RemoteTerminal>;
   attentionIds: Set<number>;
   workingIds: Set<number>;
+  laneHookStatuses: Map<number, AgentHookStatus>;
   notes: string;
   tasks: TaskItem[];
   homeDir: string;
@@ -613,19 +616,36 @@ export function Sidebar({
                   .map((lane) => {
                     const remote = remotes.get(lane.processId);
                     const isRunning = Boolean(remote?.running);
-                    const needsAttention = attentionIds.has(lane.processId);
-                    const isWorking = isRunning && workingIds.has(lane.processId) && !needsAttention;
+                    const hook = laneHookStatuses.get(lane.processId);
+                    const hasActiveAgent = Boolean(remote?.agent || hook);
+                    const isDotActive = lane.kind === 'agent' ? hasActiveAgent : isRunning;
+                    const isWaiting = Boolean(hook && hook.state === 'waiting');
+                    const needsAttention = !isWaiting && attentionIds.has(lane.processId);
+                    const isWorking = hook
+                      ? hook.state === 'working'
+                      : isRunning && workingIds.has(lane.processId) && !needsAttention;
+                    const detailTitle = hook
+                      ? `${lane.cwd}\nStatus (${hook.tool}): ${hook.state}${hook.detail ? ` · ${hook.detail}` : ''}`
+                      : lane.kind === 'agent' && !hasActiveAgent
+                        ? `${lane.cwd}\nShell open — no agent running`
+                        : lane.cwd;
                     return (
                       <div key={lane.processId} className="lane-list-row">
                         <button
-                          className="lane-list-btn"
+                          className={`lane-list-btn${!isDotActive && !isWaiting && !needsAttention && !isWorking ? ' idle-shell' : ''}`}
                           onClick={() => onSelectLane(lane.processId)}
-                          title={lane.cwd}
+                          title={detailTitle}
                         >
                           <span
-                            className={`dot${isRunning ? ' running' : ''}${
-                              isWorking ? ' working' : ''
-                            }${needsAttention ? ' attention' : ''}`}
+                            className={`dot${isDotActive ? ' running' : ''}${
+                              isWaiting
+                                ? ' waiting'
+                                : needsAttention
+                                  ? ' attention'
+                                  : isWorking
+                                    ? ' working'
+                                    : ''
+                            }`}
                           />
                           <span className="lane-list-name">{lane.name}</span>
                           {tabs.length > 1 && (
@@ -633,10 +653,15 @@ export function Sidebar({
                               {tabs.find((t) => t.id === lane.tabId)?.name ?? ''}
                             </span>
                           )}
+                          {isWaiting && <span className="pill waiting-soft">Waiting</span>}
                           {needsAttention && <span className="pill accent-soft">Ready</span>}
-                          {isWorking && <span className="pill working-soft">Working</span>}
-                          {!needsAttention && !isWorking && remote?.agent && (
-                            <span className="pill subtle">{remote.agent}</span>
+                          {isWorking && (
+                            <span className="pill working-soft">
+                              {hook?.detail ? `Working · ${hook.detail}` : 'Working'}
+                            </span>
+                          )}
+                          {!isWaiting && !needsAttention && !isWorking && (remote?.agent || hook?.tool) && (
+                            <span className="pill subtle">{remote?.agent || hook?.tool}</span>
                           )}
                         </button>
                         <span className="row-actions">

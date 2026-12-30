@@ -104,7 +104,8 @@ fn detect_agent_from_process(process_val: &Value) -> (u32, bool, Option<String>)
         .unwrap_or(true);
 
     let shell_pid = process_val
-        .get("shell")
+        .get("child")
+        .or_else(|| process_val.get("shell"))
         .and_then(|s| s.get("pid"))
         .and_then(|p| p.as_u64())
         .or_else(|| {
@@ -134,6 +135,10 @@ fn detect_agent_from_process(process_val: &Value) -> (u32, bool, Option<String>)
                 agent = Some("Claude".into());
             } else if name.contains("codex") {
                 agent = Some("Codex".into());
+            } else if name == "agy" || name.ends_with("/agy") || name.contains("antigravity") {
+                agent = Some("Antigravity".into());
+            } else if name == "grok" || name.ends_with("/grok") {
+                agent = Some("Grok".into());
             } else if name.contains("gemini") {
                 agent = Some("Gemini".into());
             } else if name == "pi"
@@ -312,7 +317,7 @@ fn parse_rex_apc_json(bytes: &[u8]) -> Option<RexStreamEvent> {
 
 impl RexClient {
     pub fn new(app: AppHandle) -> Self {
-        Self {
+        let client = Self {
             app,
             active: Arc::new(AtomicBool::new(false)),
             conn: Arc::new(Mutex::new(None)),
@@ -322,7 +327,46 @@ impl RexClient {
             known_terminals: Arc::new(Mutex::new(HashMap::new())),
             streams: Arc::new(Mutex::new(HashMap::new())),
             write_locks: Arc::new(Mutex::new(HashMap::new())),
-        }
+        };
+        let poll_client = client.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(4));
+            if !poll_client.active.load(Ordering::SeqCst) {
+                continue;
+            }
+            let pids: Vec<(u32, u32)> = {
+                let guard = poll_client.known_terminals.lock().unwrap();
+                guard
+                    .values()
+                    .filter(|t| t.running && t.pid > 0)
+                    .map(|t| (t.id, t.pid))
+                    .collect()
+            };
+            if pids.is_empty() {
+                continue;
+            }
+            let detected: Vec<(u32, Option<String>)> = pids
+                .into_iter()
+                .map(|(id, pid)| (id, foreground_agent(pid)))
+                .collect();
+            let changed = {
+                let mut guard = poll_client.known_terminals.lock().unwrap();
+                let mut any = false;
+                for (id, agent) in detected {
+                    if let Some(t) = guard.get_mut(&id) {
+                        if t.agent != agent {
+                            t.agent = agent;
+                            any = true;
+                        }
+                    }
+                }
+                any
+            };
+            if changed {
+                poll_client.emit_state();
+            }
+        });
+        client
     }
 
     pub fn set_active(&self, active: bool) {

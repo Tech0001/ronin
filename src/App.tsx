@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AgentHookStatus,
   AppSettings,
   CanvasTab,
   DaemonStatus,
@@ -26,7 +27,7 @@ import {
   swapCollapsedInColumn,
   toggleCollapseWithGravity,
 } from './lib/terminalLayout';
-import { baseName, shortenHome } from './lib/terminalFiles';
+import { baseName, matchLaneHookStatus, shortenHome } from './lib/terminalFiles';
 import { applyThemeToDocument } from './lib/theme';
 import { Icon, RoninMark } from './components/Icon';
 import { OutputHandler, TerminalPane } from './components/TerminalPane';
@@ -107,6 +108,9 @@ export function App() {
   const attentionIdsRef = useRef(attentionIds);
   attentionIdsRef.current = attentionIds;
   const [workingIds, setWorkingIds] = useState<Set<number>>(() => new Set());
+  const [hookStatuses, setHookStatuses] = useState<AgentHookStatus[]>([]);
+  const [ledgerHookEnabled, setLedgerHookEnabled] = useState(true);
+  const prevHookStateRef = useRef<Map<number, string>>(new Map());
   const [snapGuides, setSnapGuides] = useState<SnapGuides | null>(null);
   const [folderBranches, setFolderBranches] = useState<Record<string, string>>({});
   const [laneGit, setLaneGit] = useState<Map<number, LaneGitInfo>>(() => new Map());
@@ -272,7 +276,7 @@ export function App() {
 
     void (async () => {
       try {
-        const [uState, uOutput, uConn, uTheme] = await Promise.all([
+        const [uState, uOutput, uConn, uTheme, uAgentStatus] = await Promise.all([
           api.onDaemonState((terminals) => {
             if (disposed) return;
             mergeRemotes(terminals);
@@ -296,15 +300,22 @@ export function App() {
           api.onThemeChanged((nextTheme) => {
             if (!disposed) setTheme(nextTheme);
           }),
+          api.onAgentStatus((statuses) => {
+            if (!disposed) setHookStatuses(statuses);
+          }),
         ]);
         if (disposed) {
           uState();
           uOutput();
           uConn();
           uTheme();
+          uAgentStatus();
           return;
         }
-        unlisteners.push(uState, uOutput, uConn, uTheme);
+        unlisteners.push(uState, uOutput, uConn, uTheme, uAgentStatus);
+
+        void api.agentStatusList().then((s) => !disposed && setHookStatuses(s)).catch(() => {});
+        void api.getLedgerHook().then((v) => !disposed && setLedgerHookEnabled(v)).catch(() => {});
 
         const data = await api.bootstrap();
         if (disposed) return;
@@ -1244,15 +1255,60 @@ export function App() {
     });
   };
 
+  const laneHookStatuses = useMemo(() => {
+    const map = new Map<number, AgentHookStatus>();
+    for (const lane of workspace.lanes) {
+      const matched = matchLaneHookStatus(lane, hookStatuses);
+      if (matched) map.set(lane.processId, matched);
+    }
+    return map;
+  }, [workspace.lanes, hookStatuses]);
+  const laneHookStatusesRef = useRef(laneHookStatuses);
+  laneHookStatusesRef.current = laneHookStatuses;
+
+  // Periodic liveness refresh so exited agents clear promptly even without SessionEnd.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void api.agentStatusList().then(setHookStatuses).catch(() => {});
+    }, 8000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Reconcile hook state transitions into Ready attention badges:
+  // working/waiting -> done (while unfocused) marks Ready; entering working clears stale Ready.
+  useEffect(() => {
+    const prevMap = prevHookStateRef.current;
+    const nextMap = new Map<number, string>();
+    for (const [id, status] of laneHookStatuses) {
+      const prev = prevMap.get(id);
+      nextMap.set(id, status.state);
+      if (status.state === 'working' && prev !== 'working') {
+        clearAttention(id);
+      } else if (
+        status.state === 'done' &&
+        (prev === 'working' || prev === 'waiting') &&
+        !(terminalFocusedRef.current && activeLaneRef.current === id)
+      ) {
+        markAttention(id);
+      }
+    }
+    prevHookStateRef.current = nextMap;
+  }, [laneHookStatuses, clearAttention, markAttention]);
+
   const jumpToReadyLane = () => {
     const ws = workspaceRef.current;
-    const ready = ws.lanes.filter((l) => attentionIdsRef.current.has(l.processId));
-    if (!ready.length) return;
+    const hooks = laneHookStatusesRef.current;
+    const waiting = ws.lanes.filter((l) => hooks.get(l.processId)?.state === 'waiting');
+    const ready = ws.lanes.filter(
+      (l) => hooks.get(l.processId)?.state !== 'waiting' && attentionIdsRef.current.has(l.processId),
+    );
+    const all = [...waiting, ...ready];
+    if (!all.length) return;
     const curTab = ws.tabs?.some((t) => t.id === ws.activeTabId)
       ? ws.activeTabId
       : ws.tabs?.[0]?.id ?? 'main';
-    const onCurTab = ready.filter((l) => (l.tabId || 'main') === curTab);
-    const pool = onCurTab.length ? onCurTab : ready;
+    const onCurTab = all.filter((l) => (l.tabId || 'main') === curTab);
+    const pool = onCurTab.length ? onCurTab : all;
     const activeId = activeLaneRef.current;
     const activeIdx = pool.findIndex((l) => l.processId === activeId);
     const target = pool[(activeIdx + 1) % pool.length];
@@ -1293,9 +1349,20 @@ export function App() {
   const jumpToReadyLaneRef = useRef(jumpToReadyLane);
   jumpToReadyLaneRef.current = jumpToReadyLane;
 
+  const waitingCount = useMemo(
+    () =>
+      workspace.lanes.filter((l) => laneHookStatuses.get(l.processId)?.state === 'waiting').length,
+    [workspace.lanes, laneHookStatuses],
+  );
+
   const readyCount = useMemo(
-    () => workspace.lanes.filter((l) => attentionIds.has(l.processId)).length,
-    [workspace.lanes, attentionIds],
+    () =>
+      workspace.lanes.filter(
+        (l) =>
+          laneHookStatuses.get(l.processId)?.state !== 'waiting' &&
+          attentionIds.has(l.processId),
+      ).length,
+    [workspace.lanes, laneHookStatuses, attentionIds],
   );
 
   const canvasDimensions = useMemo(() => {
@@ -1390,6 +1457,7 @@ export function App() {
           remotes={remotes}
           attentionIds={attentionIds}
           workingIds={workingIds}
+          laneHookStatuses={laneHookStatuses}
           notes={workspace.notes}
           tasks={workspace.tasks}
           homeDir={homeDir}
@@ -1499,20 +1567,29 @@ export function App() {
             <div className="tab-strip" role="tablist" aria-label="Canvas pages">
               {tabs.map((t) => {
                 const isActive = t.id === activeTabId;
+                const hasBgWaiting =
+                  !isActive &&
+                  workspace.lanes.some(
+                    (l) =>
+                      (l.tabId || 'main') === t.id &&
+                      laneHookStatuses.get(l.processId)?.state === 'waiting',
+                  );
                 const hasBgAttention =
                   !isActive &&
+                  !hasBgWaiting &&
                   workspace.lanes.some(
                     (l) => (l.tabId || 'main') === t.id && attentionIds.has(l.processId),
                   );
                 const hasBgWorking =
                   !isActive &&
+                  !hasBgWaiting &&
                   !hasBgAttention &&
-                  workspace.lanes.some(
-                    (l) =>
-                      (l.tabId || 'main') === t.id &&
-                      workingIds.has(l.processId) &&
-                      remotes.get(l.processId)?.running,
-                  );
+                  workspace.lanes.some((l) => {
+                    if ((l.tabId || 'main') !== t.id) return false;
+                    const hook = laneHookStatuses.get(l.processId);
+                    if (hook) return hook.state === 'working';
+                    return workingIds.has(l.processId) && remotes.get(l.processId)?.running;
+                  });
                 if (renamingTabId === t.id) {
                   return (
                     <input
@@ -1545,6 +1622,7 @@ export function App() {
                       setTabRenameDraft(t.name);
                     }}
                   >
+                    {hasBgWaiting && <span className="dot waiting" />}
                     {hasBgAttention && <span className="dot attention" />}
                     {hasBgWorking && <span className="dot running working" />}
                     <span>{t.name}</span>
@@ -1586,14 +1664,20 @@ export function App() {
           </div>
 
           <div className="topbar-right">
-            {readyCount > 0 && (
+            {(waitingCount > 0 || readyCount > 0) && (
               <button
                 className="ready-jump-pill"
-                title="Jump to next Ready agent (Ctrl+Alt+R)"
+                title="Jump to next Waiting or Ready agent (Ctrl+Alt+R)"
                 onClick={jumpToReadyLane}
               >
-                <span className="dot attention" />
-                <span>{readyCount} Ready</span>
+                <span className={`dot ${waitingCount > 0 ? 'waiting' : 'attention'}`} />
+                <span>
+                  {waitingCount > 0 && readyCount > 0
+                    ? `${waitingCount} Waiting · ${readyCount} Ready`
+                    : waitingCount > 0
+                      ? `${waitingCount} Waiting`
+                      : `${readyCount} Ready`}
+                </span>
                 <kbd>Ctrl+Alt+R</kbd>
               </button>
             )}
@@ -1737,8 +1821,14 @@ export function App() {
               const isRunning = Boolean(remote?.running);
               const isMax = maximizedId === lane.processId;
               const isCollapsed = Boolean(lane.collapsed) && !isMax;
-              const needsAttention = attentionIds.has(lane.processId);
-              const isWorking = isRunning && workingIds.has(lane.processId) && !needsAttention;
+              const hook = laneHookStatuses.get(lane.processId);
+              const hasActiveAgent = Boolean(remote?.agent || hook);
+              const isDotActive = lane.kind === 'agent' ? hasActiveAgent : isRunning;
+              const isWaiting = Boolean(hook && hook.state === 'waiting');
+              const needsAttention = !isWaiting && attentionIds.has(lane.processId);
+              const isWorking = hook
+                ? hook.state === 'working'
+                : isRunning && workingIds.has(lane.processId) && !needsAttention;
               const effectiveFontSize = lane.fontSize ?? workspace.settings.fontSize;
               const git = laneGit.get(lane.processId);
               const branchLabel = git?.branch
@@ -1752,7 +1842,7 @@ export function App() {
                   data-lane-id={lane.processId}
                   className={`lane-card${isMax ? ' maximized' : ''}${
                     isCollapsed ? ' collapsed' : ''
-                  }${needsAttention ? ' attention' : ''}`}
+                  }${isWaiting ? ' waiting' : needsAttention ? ' attention' : ''}`}
                   onMouseDownCapture={() => {
                     if (needsAttention) clearAttention(lane.processId);
                   }}
@@ -1792,9 +1882,15 @@ export function App() {
                     }}
                   >
                     <span
-                      className={`dot${isRunning ? ' running' : ''}${
-                        isWorking ? ' working' : ''
-                      }${needsAttention ? ' attention' : ''}`}
+                      className={`dot${isDotActive ? ' running' : ''}${
+                        isWaiting
+                          ? ' waiting'
+                          : needsAttention
+                            ? ' attention'
+                            : isWorking
+                              ? ' working'
+                              : ''
+                      }`}
                     />
                     <strong
                       className="lane-title"
@@ -1802,17 +1898,28 @@ export function App() {
                     >
                       {lane.name}
                     </strong>
-                    <span className={`lane-kind${remote?.agent ? ' agent-live' : ''}`}>
-                      {remote?.agent ? remote.agent : lane.kind}
+                    <span className={`lane-kind${remote?.agent || hook ? ' agent-live' : ''}`}>
+                      {remote?.agent || hook?.tool || lane.kind}
                     </span>
+                    {isWaiting && (
+                      <span
+                        className="lane-waiting-pill"
+                        title={`Waiting for approval${hook?.detail ? ` (${hook.detail})` : ''}`}
+                      >
+                        Waiting
+                      </span>
+                    )}
                     {needsAttention && (
-                      <span className="lane-ready-pill" title="New output settled while unfocused">
+                      <span className="lane-ready-pill" title="Agent finished turn">
                         Ready
                       </span>
                     )}
                     {isCollapsed && isWorking && (
-                      <span className="lane-working-pill" title="Receiving live output">
-                        Working
+                      <span
+                        className="lane-working-pill"
+                        title={hook?.detail ? `Working · ${hook.detail}` : 'Agent working'}
+                      >
+                        {hook?.detail ? `Working · ${hook.detail}` : 'Working'}
                       </span>
                     )}
                     {lane.fontSize !== undefined && (
@@ -1905,6 +2012,7 @@ export function App() {
                     remote={remote}
                     connected={daemon.connected}
                     collapsed={isCollapsed}
+                    hookTracked={Boolean(hook)}
                     fontSize={effectiveFontSize}
                     defaultFontSize={workspace.settings.fontSize}
                     fontFamily={workspace.settings.fontFamily}
@@ -2054,6 +2162,18 @@ export function App() {
           theme={theme}
           daemon={daemon}
           runningCount={runningCount}
+          ledgerHookEnabled={ledgerHookEnabled}
+          hookTrackedCount={hookStatuses.length}
+          onToggleLedgerHook={(enabled) => {
+            setLedgerHookEnabled(enabled);
+            void api
+              .setLedgerHook(enabled)
+              .then((val) => {
+                setLedgerHookEnabled(val);
+                showToast(`Ledger auto-status hook ${val ? 'enabled' : 'disabled'}.`);
+              })
+              .catch((err) => showToast(String(err)));
+          }}
           onChangeSettings={(settings: AppSettings) => {
             const backendChanged =
               (settings.terminalBackend ?? 'daemon') !==

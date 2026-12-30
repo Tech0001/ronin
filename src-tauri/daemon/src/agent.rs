@@ -11,8 +11,11 @@ fn basename_lower(value: &str) -> String {
 fn known_agent(name: &str) -> Option<&'static str> {
     match name {
         "claude" => Some("Claude"),
-        "codex" => Some("Codex"),
+        "codex" | "codex-cli" => Some("Codex"),
+        "agy" | "antigravity" => Some("Antigravity"),
+        "grok" => Some("Grok"),
         "pi" => Some("Pi"),
+        "omp" => Some("omp"),
         "gemini" => Some("Gemini"),
         "aider" => Some("Aider"),
         "opencode" => Some("OpenCode"),
@@ -59,7 +62,71 @@ pub fn agent_from_argv(argv: &[String]) -> Option<String> {
     known_agent(stem).map(str::to_string)
 }
 
-/// Inspect only the terminal's foreground process group on Linux (`/proc`).
+#[cfg(target_os = "linux")]
+fn cmdline_argv(pid: u32) -> Option<Vec<String>> {
+    let cmdline_bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let argv: Vec<String> = cmdline_bytes
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    if argv.is_empty() {
+        None
+    } else {
+        Some(argv)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn direct_children(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return out;
+    };
+    for task in tasks.flatten() {
+        let Ok(raw) = fs::read_to_string(task.path().join("children")) else {
+            continue;
+        };
+        for tok in raw.split_whitespace() {
+            if let Ok(child) = tok.parse::<u32>() {
+                if child != pid && !out.contains(&child) {
+                    out.push(child);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn find_agent_in_subtree(root_pid: u32, max_depth: usize) -> Option<String> {
+    let mut frontier = vec![root_pid];
+    let mut visited = Vec::with_capacity(8);
+    for depth in 0..=max_depth {
+        let mut next = Vec::new();
+        for pid in frontier {
+            if visited.contains(&pid) {
+                continue;
+            }
+            visited.push(pid);
+            if let Some(argv) = cmdline_argv(pid) {
+                if let Some(agent) = agent_from_argv(&argv) {
+                    return Some(agent);
+                }
+            }
+            if depth < max_depth {
+                next.extend(direct_children(pid));
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    None
+}
+
+/// Inspect the terminal's foreground process group (and wrapper children such as `orrery`) on Linux (`/proc`).
 #[cfg(target_os = "linux")]
 pub fn foreground_agent(shell_pid: u32) -> Option<String> {
     if shell_pid == 0 {
@@ -73,13 +140,7 @@ pub fn foreground_agent(shell_pid: u32) -> Option<String> {
     if tpgid == 0 || tpgid == shell_pid {
         return None;
     }
-    let cmdline_bytes = fs::read(format!("/proc/{tpgid}/cmdline")).ok()?;
-    let argv: Vec<String> = cmdline_bytes
-        .split(|&b| b == 0)
-        .filter(|part| !part.is_empty())
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect();
-    agent_from_argv(&argv)
+    find_agent_in_subtree(tpgid, 3)
 }
 
 /// Inspect foreground process group on macOS via `ps`.

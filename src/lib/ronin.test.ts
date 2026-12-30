@@ -12,7 +12,13 @@ import {
   toggleCollapseWithGravity,
 } from './terminalLayout';
 import { terminalLinkMode, terminalLinks } from './terminalLinks';
-import { quoteTerminalPaths, shortenHome, terminalDropPaths, TERMINAL_PATHS_MIME } from './terminalFiles';
+import {
+  matchLaneHookStatus,
+  quoteTerminalPaths,
+  shortenHome,
+  terminalDropPaths,
+  TERMINAL_PATHS_MIME,
+} from './terminalFiles';
 import { decodeOsc52Clipboard, terminalShortcut } from './terminalShortcuts';
 import { renderMarkdownDocument, tokenizeCodeLine } from './highlight';
 
@@ -359,6 +365,23 @@ describe('terminalFiles & shortcuts', () => {
     expect(decodeOsc52Clipboard('c;?')).toBeNull();
     expect(decodeOsc52Clipboard('c;')).toBeNull();
     expect(decodeOsc52Clipboard('invalid')).toBeNull();
+  });
+
+  it('matches lanes to hook-backed agent statuses by cwd, name, or agent- folder prefix', () => {
+    const statuses = [
+      { agent: 'Vega', cwd: '/home/pc/Documents/GitHub/agent-Vega' },
+      { agent: 'Nova', cwd: '/home/pc/Documents/GitHub/other-dir' },
+    ];
+    expect(
+      matchLaneHookStatus({ name: 'Renamed', cwd: '/home/pc/Documents/GitHub/agent-Vega/' }, statuses)?.agent,
+    ).toBe('Vega');
+    expect(
+      matchLaneHookStatus({ name: 'nova', cwd: '/tmp/elsewhere' }, statuses)?.agent,
+    ).toBe('Nova');
+    expect(
+      matchLaneHookStatus({ name: 'Custom', cwd: '/home/pc/Documents/GitHub/agent-Nova' }, statuses)?.agent,
+    ).toBe('Nova');
+    expect(matchLaneHookStatus({ name: 'Unmatched', cwd: '/tmp/foo' }, statuses)).toBeUndefined();
   });
 
   it('tokenizes rust keywords and comments', () => {

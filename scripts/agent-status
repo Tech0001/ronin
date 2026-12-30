@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""
+Ground-truth agent lifecycle status tracker for Ronin & Ledger.
+
+Reads hook events from Codex, Antigravity (agy), and Claude Code and writes
+atomic per-agent JSON status files into ${XDG_RUNTIME_DIR:-/tmp}/ronin-agent-status/.
+Also provides:
+  - `agent-status`                  : formatted live table of agents
+  - `agent-status --json`           : JSON array of live agent statuses
+  - `agent-status --brief`          : compact multi-line summary (Ledger format)
+  - `agent-status ledger on|off|status` : toggle automatic Ledger PreInvocation injection
+  - `agent-status hook <tool> <event>`  : internal hook entrypoint
+"""
+
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+HOME = pathlib.Path.home()
+RUNTIME_DIR = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "ronin-agent-status"
+CONFIG_DIR = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or (HOME / ".config")) / "ronin"
+LEDGER_TOGGLE_FILE = CONFIG_DIR / "ledger-status-hook"
+ORRERY_HOSTS_DIR = HOME / ".orrery" / "session-hosts"
+
+LEDGER_AGENT_NAMES = {"ledger"}
+STALE_PRUNE_SECS = 600
+LEDGER_MIN_REFRESH_SECS = 60
+
+
+def ensure_runtime_dir() -> pathlib.Path:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(RUNTIME_DIR, 0o700)
+    except OSError:
+        pass
+    return RUNTIME_DIR
+
+
+def slugify(name: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9._-]+", "-", name.strip()).strip("-").lower()
+    return s or "unknown"
+
+
+def read_proc_stat(pid: int) -> Optional[Tuple[int, str, str]]:
+    """Return (ppid, comm, start_ticks) for Linux PID, or None if not running."""
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    lparen = raw.find("(")
+    if lparen < 0 or rparen < 0 or rparen <= lparen:
+        return None
+    comm = raw[lparen + 1 : rparen]
+    rest = raw[rparen + 2 :].split()
+    if len(rest) < 20:
+        return None
+    try:
+        ppid = int(rest[1])
+    except ValueError:
+        return None
+    start_ticks = rest[19]
+    return ppid, comm, start_ticks
+
+
+def read_proc_env_var(pid: int, var_name: str) -> Optional[str]:
+    prefix = f"{var_name}=".encode("utf-8")
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    for entry in raw.split(b"\x00"):
+        if entry.startswith(prefix):
+            val = entry[len(prefix) :].decode("utf-8", errors="replace").strip()
+            return val or None
+    return None
+
+
+def is_pid_alive(pid: int, expected_start: Optional[str] = None) -> bool:
+    if pid <= 0:
+        return False
+    stat = read_proc_stat(pid)
+    if stat is None:
+        return False
+    if expected_start and str(stat[2]) != str(expected_start):
+        return False
+    return True
+
+
+def walk_ancestors(start_pid: int, max_depth: int = 16) -> List[Tuple[int, str, str]]:
+    """Return list of (pid, comm, start_ticks) walking up from start_pid."""
+    out: List[Tuple[int, str, str]] = []
+    seen = set()
+    pid = start_pid
+    for _ in range(max_depth):
+        if pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        stat = read_proc_stat(pid)
+        if stat is None:
+            break
+        ppid, comm, start_ticks = stat
+        out.append((pid, comm, start_ticks))
+        pid = ppid
+    return out
+
+
+def read_orrery_host(pid: int) -> Optional[Dict[str, Any]]:
+    path = ORRERY_HOSTS_DIR / f"{pid}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def agent_name_from_cwd(cwd: str) -> str:
+    base = pathlib.Path(cwd).name.strip()
+    if not base:
+        return "unknown"
+    if base.lower().startswith("agent-") and len(base) > 6:
+        return base[6:]
+    return base
+
+
+def identify_agent(tool: str, hook_input: Dict[str, Any]) -> Tuple[str, int, str, str, Optional[str]]:
+    """
+    Resolve (agent_name, root_pid, pid_start, cwd, expected_agy_session).
+    Prefers Orrery's live session-host record for the ancestor process, then ORRERY_AGENT env,
+    then cwd folder basename (`agent-Vega` -> `Vega`).
+    """
+    ancestors = walk_ancestors(os.getppid())
+    cwd = str(hook_input.get("cwd") or hook_input.get("workingDirectory") or os.getcwd())
+
+    # 1. Check Orrery session-hosts for exact agent name and root process PID
+    for pid, _comm, start_ticks in ancestors:
+        rec = read_orrery_host(pid)
+        if rec and isinstance(rec.get("agent"), str) and rec["agent"].strip():
+            rec_start = str(rec.get("start") or start_ticks)
+            if rec_start == start_ticks or not rec.get("start"):
+                agy_sess = rec.get("antigravitySession")
+                return (
+                    rec["agent"].strip(),
+                    int(rec.get("pid") or pid),
+                    rec_start,
+                    cwd,
+                    agy_sess if isinstance(agy_sess, str) else None,
+                )
+
+    # 2. Match tool process in ancestry for PID liveness tracking
+    tool_comms = {
+        "codex": {"codex", "codex-cli"},
+        "claude": {"claude", "node"},
+        "agy": {"agy", "antigravity"},
+    }.get(tool, {tool})
+
+    root_pid = os.getppid()
+    root_start = ""
+    if ancestors:
+        root_pid, _, root_start = ancestors[0]
+        for pid, comm, start_ticks in ancestors:
+            if comm.lower() in tool_comms:
+                root_pid, root_start = pid, start_ticks
+                break
+
+    # 3. Check ORRERY_AGENT env var (self or ancestors)
+    env_agent = (os.environ.get("ORRERY_AGENT") or "").strip()
+    if not env_agent:
+        for pid, _comm, _start in ancestors[:6]:
+            found = read_proc_env_var(pid, "ORRERY_AGENT")
+            if found:
+                env_agent = found
+                break
+
+    agent_name = env_agent or agent_name_from_cwd(cwd)
+    return agent_name, root_pid, root_start, cwd, None
+
+
+def extract_tool_detail(hook_input: Dict[str, Any]) -> str:
+    for key in ("tool_name", "toolName", "name", "tool"):
+        val = hook_input.get(key)
+        if isinstance(val, str) and val.strip():
+            s = val.strip()
+            # Shorten long MCP tool names like mcp__orrery__search -> orrery/search
+            if s.startswith("mcp__"):
+                parts = [p for p in s.split("__") if p]
+                if len(parts) >= 3:
+                    s = f"{parts[1]}/{parts[2]}"
+            elif s.startswith("default_api:"):
+                s = s[len("default_api:") :]
+            return s[:40]
+    return ""
+
+
+def atomic_write_json(path: pathlib.Path, payload: Dict[str, Any]) -> None:
+    ensure_runtime_dir()
+    tmp = path.with_suffix(f".tmp.{os.getpid()}")
+    data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def read_json_safe(path: pathlib.Path) -> Optional[Dict[str, Any]]:
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def ledger_hook_enabled() -> bool:
+    try:
+        val = LEDGER_TOGGLE_FILE.read_text(encoding="utf-8").strip().lower()
+        return val not in ("0", "false", "off", "no", "disabled")
+    except OSError:
+        return True
+
+
+def set_ledger_hook_enabled(enabled: bool) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = LEDGER_TOGGLE_FILE.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text("on\n" if enabled else "off\n", encoding="utf-8")
+    os.replace(tmp, LEDGER_TOGGLE_FILE)
+
+
+def discover_idle_agents(seen_agents: set, seen_pids: set) -> List[Dict[str, Any]]:
+    """
+    Include live agents that have opened/resumed cleanly but haven't fired their first hook
+    event yet (e.g. right after `codex resume`), reading Orrery session-hosts and /proc.
+    """
+    found: List[Dict[str, Any]] = []
+    now = time.time()
+
+    # 1. Live Orrery session-hosts records
+    if ORRERY_HOSTS_DIR.exists():
+        for path in sorted(ORRERY_HOSTS_DIR.glob("*.json")):
+            rec = read_json_safe(path)
+            if not rec:
+                continue
+            pid = int(rec.get("pid") or 0)
+            start = str(rec.get("start") or "")
+            agent = str(rec.get("agent") or "").strip()
+            tool = str(rec.get("tool") or "").strip()
+            if not agent or not is_pid_alive(pid, start or None):
+                continue
+            if pid in seen_pids or agent.lower() in seen_agents:
+                continue
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                cwd = ""
+            seen_pids.add(pid)
+            seen_agents.add(agent.lower())
+            found.append(
+                {
+                    "agent": agent,
+                    "tool": "agy" if tool == "antigravity" else tool,
+                    "state": "idle",
+                    "event": "discovered",
+                    "detail": "",
+                    "pid": pid,
+                    "pidStart": start,
+                    "cwd": cwd,
+                    "sessionId": "",
+                    "updatedAt": now,
+                    "stateSince": now,
+                }
+            )
+
+    # 2. Any live codex/agy/claude process not yet tracked by Orrery or hooks
+    proc_root = pathlib.Path("/proc")
+    if proc_root.exists():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in seen_pids:
+                continue
+            stat = read_proc_stat(pid)
+            if stat is None:
+                continue
+            _ppid, comm, start_ticks = stat
+            comm_low = comm.lower()
+            if comm_low in ("codex", "codex-cli"):
+                tool = "codex"
+            elif comm_low in ("agy", "antigravity"):
+                tool = "agy"
+            elif comm_low == "claude":
+                tool = "claude"
+            else:
+                continue
+            env_agent = read_proc_env_var(pid, "ORRERY_AGENT")
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                cwd = ""
+            agent = env_agent or (agent_name_from_cwd(cwd) if cwd else "")
+            if not agent or agent.lower() in seen_agents:
+                continue
+            seen_pids.add(pid)
+            seen_agents.add(agent.lower())
+            found.append(
+                {
+                    "agent": agent,
+                    "tool": tool,
+                    "state": "idle",
+                    "event": "discovered",
+                    "detail": "",
+                    "pid": pid,
+                    "pidStart": start_ticks,
+                    "cwd": cwd,
+                    "sessionId": "",
+                    "updatedAt": now,
+                    "stateSince": now,
+                }
+            )
+
+    return found
+
+
+def load_live_statuses(exclude_agents: Optional[set] = None) -> List[Dict[str, Any]]:
+    now = time.time()
+    exclude = {a.lower() for a in (exclude_agents or set())}
+    results: List[Dict[str, Any]] = []
+    seen_agents: set = set()
+    seen_pids: set = set()
+
+    if RUNTIME_DIR.exists():
+        for path in sorted(RUNTIME_DIR.glob("*.json")):
+            if path.name.startswith("."):
+                continue
+            rec = read_json_safe(path)
+            if not rec:
+                continue
+            pid = int(rec.get("pid") or 0)
+            pid_start = str(rec.get("pidStart") or "")
+            updated_at = float(rec.get("updatedAt") or 0)
+            if not is_pid_alive(pid, pid_start or None):
+                if now - updated_at > STALE_PRUNE_SECS:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                continue
+            agent = str(rec.get("agent") or path.stem)
+            seen_pids.add(pid)
+            seen_agents.add(agent.lower())
+            if agent.lower() in exclude:
+                continue
+            results.append(rec)
+
+    for rec in discover_idle_agents(seen_agents, seen_pids):
+        if str(rec.get("agent") or "").lower() not in exclude:
+            results.append(rec)
+
+    order = {"waiting": 0, "working": 1, "done": 2, "idle": 3}
+    results.sort(
+        key=lambda r: (
+            order.get(str(r.get("state") or "idle"), 9),
+            -float(r.get("updatedAt") or 0),
+            str(r.get("agent") or "").lower(),
+        )
+    )
+    return results
+
+
+def format_duration(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    m, rem = divmod(s, 60)
+    if m < 60:
+        return f"{m}m" if rem == 0 or m >= 5 else f"{m}m{rem}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m}m" if m else f"{h}h"
+
+
+def format_brief_summary(statuses: List[Dict[str, Any]], now: Optional[float] = None) -> str:
+    if not statuses:
+        return ""
+    now_ts = now if now is not None else time.time()
+    by_state: Dict[str, List[str]] = {"waiting": [], "working": [], "done": [], "idle": []}
+
+    for r in statuses:
+        st = str(r.get("state") or "idle")
+        name = str(r.get("agent") or "?")
+        detail = str(r.get("detail") or "").strip()
+        since = float(r.get("stateSince") or r.get("updatedAt") or now_ts)
+        age = format_duration(now_ts - since)
+
+        if st == "working":
+            info = f"{detail}, {age}" if detail else age
+            by_state["working"].append(f"{name} ({info})")
+        elif st == "waiting":
+            info = f"{detail}, {age}" if detail else age
+            by_state["waiting"].append(f"{name} ({info})")
+        elif st == "done":
+            suffix = f"{detail}, {age} ago" if detail else f"{age} ago"
+            by_state["done"].append(f"{name} ({suffix})")
+        else:
+            by_state["idle"].append(name)
+
+    lines = [f"[Live Agent Status — {time.strftime('%H:%M:%S', time.localtime(now_ts))}]"]
+    if by_state["waiting"]:
+        lines.append("Waiting for approval: " + ", ".join(by_state["waiting"]))
+    if by_state["working"]:
+        lines.append("Working: " + ", ".join(by_state["working"]))
+    if by_state["done"]:
+        lines.append("Done: " + ", ".join(by_state["done"]))
+    if by_state["idle"]:
+        lines.append("Idle: " + ", ".join(by_state["idle"]))
+    lines.append("(Run `agent-status` anytime to refresh; toggle with `agent-status ledger off`.)")
+    return "\n".join(lines)
+
+
+def build_ledger_injection(conv_id: str) -> Optional[str]:
+    if not ledger_hook_enabled():
+        return None
+    statuses = load_live_statuses(exclude_agents=LEDGER_AGENT_NAMES)
+    if not statuses:
+        return None
+
+    sig = "|".join(
+        f"{r.get('agent')}:{r.get('state')}:{r.get('detail', '')}" for r in statuses
+    )
+    now = time.time()
+    cache_key = slugify(conv_id) if conv_id else "default"
+    cache_file = ensure_runtime_dir() / f".ledger-last-{cache_key}.json"
+    prev = read_json_safe(cache_file) or {}
+    prev_sig = prev.get("sig")
+    prev_ts = float(prev.get("ts") or 0)
+
+    if prev_sig == sig and (now - prev_ts) < LEDGER_MIN_REFRESH_SECS:
+        return None
+
+    atomic_write_json(cache_file, {"sig": sig, "ts": now})
+    return format_brief_summary(statuses, now=now)
+
+
+def handle_hook(tool: str, event: str) -> int:
+    raw = ""
+    try:
+        if not sys.stdin.isatty():
+            raw = sys.stdin.read()
+    except OSError:
+        raw = ""
+
+    hook_input: Dict[str, Any] = {}
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                hook_input = parsed
+        except ValueError:
+            hook_input = {}
+
+    is_subagent = bool(hook_input.get("agent_id")) or event in ("SubagentStart", "SubagentStop")
+    agent_name, root_pid, pid_start, cwd, expected_agy_session = identify_agent(tool, hook_input)
+
+    # For Antigravity, ignore subagent conversations (different conversationId than session-host)
+    conv_id = str(hook_input.get("conversationId") or hook_input.get("session_id") or "")
+    if tool == "agy" and expected_agy_session and conv_id and conv_id != expected_agy_session:
+        is_subagent = True
+
+    if not is_subagent:
+        status_path = ensure_runtime_dir() / f"{slugify(agent_name)}.json"
+        if event == "SessionEnd":
+            try:
+                status_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            now = time.time()
+            prev = read_json_safe(status_path) or {}
+            prev_state = str(prev.get("state") or "")
+            prev_pid = int(prev.get("pid") or 0)
+            prev_since = float(prev.get("stateSince") or now)
+
+            detail = extract_tool_detail(hook_input)
+            if event == "SessionStart":
+                next_state = "idle"
+                detail = ""
+            elif event in ("UserPromptSubmit", "PreInvocation", "ElicitationResult"):
+                next_state = "working"
+                detail = ""
+            elif event == "PreToolUse":
+                next_state = "working"
+            elif event in ("PostToolUse", "PostToolUseFailure", "PostToolBatch"):
+                next_state = "working"
+                detail = ""
+            elif event in ("PermissionRequest", "Elicitation"):
+                next_state = "waiting"
+                detail = detail or "approval"
+            elif event in ("Stop", "StopFailure", "Interrupt"):
+                if tool == "agy" and event == "Stop" and hook_input.get("fullyIdle") is False:
+                    next_state = "working"
+                    detail = "background"
+                else:
+                    next_state = "done"
+                    if event == "Interrupt":
+                        detail = "interrupted"
+                    elif event == "StopFailure":
+                        detail = "error"
+                    else:
+                        detail = ""
+            else:
+                next_state = prev_state or "working"
+
+            same_state = prev_state == next_state and prev_pid == root_pid
+            state_since = prev_since if same_state else now
+
+            record = {
+                "agent": agent_name,
+                "tool": tool,
+                "state": next_state,
+                "event": event,
+                "detail": detail,
+                "pid": root_pid,
+                "pidStart": pid_start,
+                "cwd": cwd,
+                "sessionId": conv_id,
+                "updatedAt": now,
+                "stateSince": state_since,
+            }
+            try:
+                atomic_write_json(status_path, record)
+            except OSError:
+                pass
+
+    # Emit tool-required hook response on stdout
+    if tool == "agy":
+        if event == "PreInvocation":
+            injected = None
+            if not is_subagent and agent_name.lower() in LEDGER_AGENT_NAMES:
+                try:
+                    injected = build_ledger_injection(conv_id)
+                except Exception:
+                    injected = None
+            if injected:
+                sys.stdout.write(
+                    json.dumps(
+                        {"injectSteps": [{"systemMessage": {"systemMessage": injected}}]},
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                sys.stdout.write("{}")
+        elif event == "Stop":
+            sys.stdout.write('{"decision":"stop"}')
+        # PreToolUse prints nothing so it never blocks tool execution
+    return 0
+
+
+def cmd_list(as_json: bool = False, brief: bool = False) -> int:
+    statuses = load_live_statuses()
+    if as_json:
+        print(json.dumps(statuses, indent=2, ensure_ascii=False))
+        return 0
+    if brief:
+        text = format_brief_summary(statuses)
+        if text:
+            print(text)
+        else:
+            print("[Live Agent Status] No active hook-tracked agents yet.")
+        return 0
+    if not statuses:
+        print("No active hook-tracked agents yet.")
+        return 0
+    now = time.time()
+    print(f"{'AGENT':<14} {'STATE':<10} {'TOOL':<10} {'DETAIL'}")
+    print("-" * 56)
+    for r in statuses:
+        agent = str(r.get("agent") or "?")
+        state = str(r.get("state") or "idle")
+        tool = str(r.get("tool") or "?")
+        detail = str(r.get("detail") or "").strip()
+        since = float(r.get("stateSince") or r.get("updatedAt") or now)
+        age = format_duration(now - since)
+        if state == "done":
+            col = f"{detail} ({age} ago)" if detail else f"{age} ago"
+        elif state in ("working", "waiting"):
+            col = f"{detail} ({age})" if detail else age
+        else:
+            col = age
+        print(f"{agent:<14} {state:<10} {tool:<10} {col}")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    if not argv or argv[0] in ("list", "--json", "--brief"):
+        return cmd_list(as_json="--json" in argv, brief="--brief" in argv)
+
+    if argv[0] == "hook" and len(argv) >= 3:
+        return handle_hook(argv[1], argv[2])
+
+    if argv[0] == "ledger":
+        sub = argv[1].lower() if len(argv) > 1 else "status"
+        if sub in ("on", "enable", "true", "1"):
+            set_ledger_hook_enabled(True)
+            print("Ledger auto-status hook: ON")
+            return 0
+        if sub in ("off", "disable", "false", "0"):
+            set_ledger_hook_enabled(False)
+            print("Ledger auto-status hook: OFF")
+            return 0
+        if sub == "status":
+            print("Ledger auto-status hook:", "ON" if ledger_hook_enabled() else "OFF")
+            return 0
+
+    if argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+
+    print(f"Unknown command: {' '.join(argv)}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except Exception:
+        # Never fail an agent hook if invoked in hook mode
+        if len(sys.argv) >= 3 and sys.argv[1] == "hook":
+            if sys.argv[2] == "agy":
+                if len(sys.argv) >= 4 and sys.argv[3] == "PreInvocation":
+                    sys.stdout.write("{}")
+                elif len(sys.argv) >= 4 and sys.argv[3] == "Stop":
+                    sys.stdout.write('{"decision":"stop"}')
+            raise SystemExit(0)
+        raise

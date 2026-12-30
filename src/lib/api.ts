@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import type {
+  AgentHookStatus,
   BootstrapPayload,
   DaemonStatus,
   DirEntryItem,
@@ -19,6 +20,9 @@ export const api = {
   bootstrap: () => invoke<BootstrapPayload>('app_bootstrap'),
   saveWorkspace: (workspace: WorkspaceState) => invoke<void>('workspace_save', { workspace }),
   getTheme: () => invoke<ThemePalette>('theme_get'),
+  agentStatusList: () => invoke<AgentHookStatus[]>('agent_status_list'),
+  getLedgerHook: () => invoke<boolean>('ledger_hook_get'),
+  setLedgerHook: (enabled: boolean) => invoke<boolean>('ledger_hook_set', { enabled }),
 
   daemonStatus: () => invoke<DaemonStatus>('daemon_status'),
   daemonList: () => invoke<RemoteTerminal[]>('daemon_list'),
@@ -95,4 +99,6 @@ export const api = {
     listen<'connected' | 'reconnecting'>('daemon:connection', (e) => cb(e.payload)),
   onThemeChanged: (cb: (theme: ThemePalette) => void): Promise<UnlistenFn> =>
     listen<ThemePalette>('theme:changed', (e) => cb(e.payload)),
+  onAgentStatus: (cb: (statuses: AgentHookStatus[]) => void): Promise<UnlistenFn> =>
+    listen<AgentHookStatus[]>('agent:status', (e) => cb(e.payload)),
 };

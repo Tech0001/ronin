@@ -26,6 +26,22 @@ export interface LaneGitInfo {
   liveCwd?: string;
 }
 
+export type AgentHookState = 'working' | 'waiting' | 'done' | 'idle';
+
+export interface AgentHookStatus {
+  agent: string;
+  tool: string;
+  state: AgentHookState;
+  event: string;
+  detail: string;
+  pid: number;
+  pidStart: string;
+  cwd: string;
+  sessionId: string;
+  updatedAt: number;
+  stateSince: number;
+}
+
 export interface RemoteTerminal {
   id: number;
   pid: number;

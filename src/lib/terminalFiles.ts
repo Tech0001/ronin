@@ -63,3 +63,22 @@ export function baseName(path: string): string {
   const trimmed = path.replace(/\/+$/, '');
   return trimmed.split('/').pop() || trimmed || '/';
 }
+
+/** Match a Ronin lane to a live hook-backed agent status (preferring exact cwd, then agent name). */
+export function matchLaneHookStatus<
+  S extends { agent: string; cwd: string },
+>(lane: { name: string; cwd: string }, statuses: readonly S[]): S | undefined {
+  if (!statuses.length) return undefined;
+  const norm = (p: string) => p.replace(/\/+$/, '');
+  const laneCwd = norm(lane.cwd);
+  const byCwd = statuses.find((s) => s.cwd && norm(s.cwd) === laneCwd);
+  if (byCwd) return byCwd;
+
+  const laneName = lane.name.trim().toLowerCase();
+  const byName = statuses.find((s) => s.agent.trim().toLowerCase() === laneName);
+  if (byName) return byName;
+
+  const dirBase = baseName(laneCwd).toLowerCase();
+  const stripped = dirBase.startsWith('agent-') ? dirBase.slice(6) : dirBase;
+  return statuses.find((s) => s.agent.trim().toLowerCase() === stripped);
+}

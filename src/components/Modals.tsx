@@ -288,6 +288,31 @@ export function LaneModal({
   );
 }
 
+type SettingsSectionId = 'general' | 'appearance' | 'agents' | 'backend';
+
+function ToggleSwitch({
+  checked,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  label: string;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      className={`switch-btn${checked ? ' on' : ''}`}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="switch-thumb" />
+    </button>
+  );
+}
+
 export function SettingsModal({
   version,
   settings,
@@ -295,6 +320,9 @@ export function SettingsModal({
   theme,
   daemon,
   runningCount,
+  ledgerHookEnabled,
+  hookTrackedCount,
+  onToggleLedgerHook,
   onChangeSettings,
   onStopAll,
   onRestartDaemon,
@@ -306,11 +334,17 @@ export function SettingsModal({
   theme: ThemePalette;
   daemon: DaemonStatus;
   runningCount: number;
+  ledgerHookEnabled: boolean;
+  hookTrackedCount: number;
+  onToggleLedgerHook: (enabled: boolean) => void;
   onChangeSettings: (next: AppSettings) => void;
   onStopAll: () => void;
   onRestartDaemon: () => void;
   onClose: () => void;
 }) {
+  const [section, setSection] = useState<SettingsSectionId>('general');
+  const isRex = (settings.terminalBackend ?? 'daemon') === 'rex';
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -323,6 +357,23 @@ export function SettingsModal({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [onClose]);
 
+  const navItems: { id: SettingsSectionId; label: string; icon: 'settings' | 'explorer' | 'agent' | 'terminal'; badge?: string }[] = [
+    { id: 'general', label: 'General', icon: 'settings' },
+    { id: 'appearance', label: 'Appearance', icon: 'explorer' },
+    {
+      id: 'agents',
+      label: 'Agents',
+      icon: 'agent',
+      badge: hookTrackedCount > 0 ? String(hookTrackedCount) : undefined,
+    },
+    {
+      id: 'backend',
+      label: 'Backend',
+      icon: 'terminal',
+      badge: isRex ? 'Rex' : undefined,
+    },
+  ];
+
   return (
     <div
       className="modal-backdrop"
@@ -330,233 +381,340 @@ export function SettingsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="dialog-card wide" role="dialog" aria-modal="true" onKeyDown={(e) => e.stopPropagation()}>
+      <div
+        className="dialog-card settings-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+        onKeyDown={(e) => e.stopPropagation()}
+      >
         <header className="dialog-head">
-          <strong>Settings & Background Service</strong>
+          <strong>Settings</strong>
           <span className="pill subtle">v{version}</span>
-          <button className="icon-btn" onClick={onClose}>
+          <button className="icon-btn" aria-label="Close settings" onClick={onClose}>
             <Icon name="close" size={14} />
           </button>
         </header>
 
-        <div className="dialog-body settings-grid">
-          <section className="settings-section">
-            <h3>Terminal Appearance</h3>
-            <div className="setting-row">
-              <div>
-                <strong>Font size</strong>
-                <small>Applies to all terminal panes</small>
-              </div>
-              <div className="stepper">
-                <button
-                  onClick={() =>
-                    onChangeSettings({
-                      ...settings,
-                      fontSize: Math.max(9, settings.fontSize - 1),
-                    })
-                  }
-                >
-                  −
-                </button>
-                <span>{settings.fontSize}px</span>
-                <button
-                  onClick={() =>
-                    onChangeSettings({
-                      ...settings,
-                      fontSize: Math.min(24, settings.fontSize + 1),
-                    })
-                  }
-                >
-                  +
-                </button>
-              </div>
-            </div>
-
-            <div className="setting-row">
-              <div>
-                <strong>Selection style</strong>
-                <small>Solid matches Ghostty’s crisp high-contrast highlight</small>
-              </div>
-              <div className="segmented">
-                <button
-                  className={settings.selectionStyle === 'solid' ? 'active' : ''}
-                  onClick={() => onChangeSettings({ ...settings, selectionStyle: 'solid' })}
-                >
-                  Solid
-                </button>
-                <button
-                  className={settings.selectionStyle === 'theme' ? 'active' : ''}
-                  onClick={() => onChangeSettings({ ...settings, selectionStyle: 'theme' })}
-                >
-                  Translucent
-                </button>
-              </div>
-            </div>
-
-            <label className="field">
-              <span>Font family</span>
-              <input
-                value={settings.fontFamily}
-                onChange={(e) => onChangeSettings({ ...settings, fontFamily: e.target.value })}
-              />
-            </label>
-
-            <label className="field">
-              <span>Shell executable (blank uses {defaultShell})</span>
-              <input
-                value={settings.shell}
-                placeholder={defaultShell}
-                onChange={(e) => onChangeSettings({ ...settings, shell: e.target.value })}
-              />
-            </label>
-
-            <label className="field">
-              <span>External editor / viewer (blank uses OS default apps)</span>
-              <input
-                value={settings.externalEditor ?? ''}
-                placeholder="OS default (e.g. omawrite, code, ghostty -e nvim)"
-                onChange={(e) =>
-                  onChangeSettings({ ...settings, externalEditor: e.target.value })
-                }
-              />
-              <div className="chip-row">
-                {[
-                  { label: 'OS default', value: '' },
-                  { label: 'omawrite', value: 'omawrite' },
-                  { label: 'code', value: 'code' },
-                  { label: 'ghostty -e nvim', value: 'ghostty -e nvim' },
-                ].map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    className={`chip${(settings.externalEditor ?? '') === preset.value ? ' active' : ''}`}
-                    onClick={() =>
-                      onChangeSettings({ ...settings, externalEditor: preset.value })
-                    }
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </label>
-
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={Boolean(settings.cursorBlink)}
-                onChange={(e) =>
-                  onChangeSettings({ ...settings, cursorBlink: e.target.checked })
-                }
-              />
-              <span>Blinking terminal cursor (off keeps idle CPU near zero)</span>
-            </label>
-
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={settings.autoStartLanes}
-                onChange={(e) =>
-                  onChangeSettings({ ...settings, autoStartLanes: e.target.checked })
-                }
-              />
-              <span>Automatically start stopped shells when Ronin launches</span>
-            </label>
-          </section>
-
-          <section className="settings-section">
-            <h3>Live Theme</h3>
-            <div className="theme-card">
-              <div className="theme-meta">
-                <span>Source</span>
-                <code>{theme.source}</code>
-              </div>
-              <div className="swatch-row">
-                {[theme.background, theme.surface, theme.foreground, theme.accent, ...theme.ansi.slice(1, 7)].map(
-                  (c, idx) => (
-                    <span
-                      key={idx}
-                      className="swatch"
-                      style={{ background: c }}
-                      title={c}
-                    />
-                  ),
-                )}
-              </div>
-            </div>
-          </section>
-
-          <section className="settings-section">
-            <h3>Terminal Backend</h3>
-            <div className="setting-row">
-              <div>
-                <strong>Session provider</strong>
-                <small>
-                  {(settings.terminalBackend ?? 'daemon') === 'rex'
-                    ? 'Uses your local Rex server (visible in Rex Mac & iOS apps)'
-                    : 'Uses Ronin’s built-in Rust daemon (default)'}
-                </small>
-              </div>
-              <div className="segmented">
-                <button
-                  className={(settings.terminalBackend ?? 'daemon') === 'daemon' ? 'active' : ''}
-                  onClick={() =>
-                    onChangeSettings({ ...settings, terminalBackend: 'daemon' })
-                  }
-                >
-                  Ronin Daemon
-                </button>
-                <button
-                  className={settings.terminalBackend === 'rex' ? 'active' : ''}
-                  onClick={() =>
-                    onChangeSettings({ ...settings, terminalBackend: 'rex' })
-                  }
-                >
-                  Rex Server
-                </button>
-              </div>
-            </div>
-            <p className="settings-desc">
-              {(settings.terminalBackend ?? 'daemon') === 'rex'
-                ? 'Terminals run as native Rex sessions on your local Rex server. Any lane started in Ronin automatically appears in Rex on macOS & iOS so you can pick up live agents from your phone.'
-                : 'Terminals run inside a detached pure-Rust daemon in its own systemd scope. Closing or reloading Ronin keeps every running agent and its scrollback intact.'}
-            </p>
-            <div className="daemon-stats">
-              <div>
-                <span>Status</span>
-                <strong className={daemon.connected ? 'ok-text' : 'warn-text'}>
-                  {daemon.connected ? 'Connected' : 'Disconnected'}
-                </strong>
-              </div>
-              {(settings.terminalBackend ?? 'daemon') === 'rex' ? (
-                <div>
-                  <span>Rex Socket</span>
-                  <code title={daemon.runtimeDir}>{daemon.runtimeDir || '—'}</code>
-                </div>
-              ) : (
-                <div>
-                  <span>Daemon PID</span>
-                  <code>{daemon.pid ?? '—'}</code>
-                </div>
-              )}
-              <div>
-                <span>Running shells</span>
-                <strong>{runningCount}</strong>
-              </div>
-            </div>
-            <div className="daemon-actions">
-              <button onClick={onStopAll} disabled={runningCount === 0}>
-                Stop all running terminals
-              </button>
+        <div className="settings-shell">
+          <nav className="settings-nav" aria-label="Settings sections">
+            {navItems.map((item) => (
               <button
-                className={(settings.terminalBackend ?? 'daemon') === 'rex' ? '' : 'btn-danger'}
-                onClick={onRestartDaemon}
+                key={item.id}
+                type="button"
+                className={`settings-nav-item${section === item.id ? ' active' : ''}`}
+                onClick={() => setSection(item.id)}
               >
-                {(settings.terminalBackend ?? 'daemon') === 'rex'
-                  ? 'Reconnect to Rex server'
-                  : 'Restart background daemon'}
+                <Icon name={item.icon} size={14} />
+                <span className="settings-nav-label">{item.label}</span>
+                {item.badge && <span className="settings-nav-badge">{item.badge}</span>}
               </button>
-            </div>
-          </section>
+            ))}
+          </nav>
+
+          <div className="settings-content">
+            {section === 'general' && (
+              <div className="settings-pane">
+                <div className="settings-pane-head">
+                  <h3>General</h3>
+                  <p>Launch behavior, shell, and external file viewer.</p>
+                </div>
+
+                <div className="settings-card">
+                  <div className="setting-item">
+                    <div className="setting-copy">
+                      <strong>Auto-start stopped shells</strong>
+                      <small>Start any non-running lanes when Ronin opens</small>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.autoStartLanes}
+                      label="Auto-start stopped shells"
+                      onChange={(autoStartLanes) =>
+                        onChangeSettings({ ...settings, autoStartLanes })
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="settings-card">
+                  <label className="setting-field">
+                    <div className="setting-copy">
+                      <strong>External editor / viewer</strong>
+                      <small>Used when opening files externally (blank uses OS default)</small>
+                    </div>
+                    <input
+                      value={settings.externalEditor ?? ''}
+                      placeholder="OS default (e.g. omawrite, code, ghostty -e nvim)"
+                      onChange={(e) =>
+                        onChangeSettings({ ...settings, externalEditor: e.target.value })
+                      }
+                    />
+                    <div className="chip-row">
+                      {[
+                        { label: 'OS default', value: '' },
+                        { label: 'omawrite', value: 'omawrite' },
+                        { label: 'code', value: 'code' },
+                        { label: 'ghostty -e nvim', value: 'ghostty -e nvim' },
+                      ].map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          className={`chip${(settings.externalEditor ?? '') === preset.value ? ' active' : ''}`}
+                          onClick={() =>
+                            onChangeSettings({ ...settings, externalEditor: preset.value })
+                          }
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </label>
+
+                  <label className="setting-field">
+                    <div className="setting-copy">
+                      <strong>Default shell</strong>
+                      <small>Leave blank to use {defaultShell}</small>
+                    </div>
+                    <input
+                      value={settings.shell}
+                      placeholder={defaultShell}
+                      onChange={(e) => onChangeSettings({ ...settings, shell: e.target.value })}
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {section === 'appearance' && (
+              <div className="settings-pane">
+                <div className="settings-pane-head">
+                  <h3>Appearance</h3>
+                  <p>Terminal typography, selection contrast, and Omarchy theme sync.</p>
+                </div>
+
+                <div className="settings-card">
+                  <div className="setting-item">
+                    <div className="setting-copy">
+                      <strong>Font size</strong>
+                      <small>Default for all panes (zoom individual panes with Ctrl+/−)</small>
+                    </div>
+                    <div className="stepper">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeSettings({
+                            ...settings,
+                            fontSize: Math.max(9, settings.fontSize - 1),
+                          })
+                        }
+                      >
+                        −
+                      </button>
+                      <span>{settings.fontSize}px</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeSettings({
+                            ...settings,
+                            fontSize: Math.min(24, settings.fontSize + 1),
+                          })
+                        }
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="setting-item">
+                    <div className="setting-copy">
+                      <strong>Selection highlight</strong>
+                      <small>Solid matches Ghostty’s high-contrast highlight</small>
+                    </div>
+                    <div className="segmented">
+                      <button
+                        type="button"
+                        className={settings.selectionStyle === 'solid' ? 'active' : ''}
+                        onClick={() => onChangeSettings({ ...settings, selectionStyle: 'solid' })}
+                      >
+                        Solid
+                      </button>
+                      <button
+                        type="button"
+                        className={settings.selectionStyle === 'theme' ? 'active' : ''}
+                        onClick={() => onChangeSettings({ ...settings, selectionStyle: 'theme' })}
+                      >
+                        Translucent
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="setting-item">
+                    <div className="setting-copy">
+                      <strong>Blinking cursor</strong>
+                      <small>Off keeps idle GPU/CPU usage near zero</small>
+                    </div>
+                    <ToggleSwitch
+                      checked={Boolean(settings.cursorBlink)}
+                      label="Blinking cursor"
+                      onChange={(cursorBlink) => onChangeSettings({ ...settings, cursorBlink })}
+                    />
+                  </div>
+
+                  <label className="setting-field">
+                    <div className="setting-copy">
+                      <strong>Font family</strong>
+                    </div>
+                    <input
+                      value={settings.fontFamily}
+                      onChange={(e) =>
+                        onChangeSettings({ ...settings, fontFamily: e.target.value })
+                      }
+                    />
+                  </label>
+                </div>
+
+                <div className="theme-card">
+                  <div className="theme-meta">
+                    <span>Live Theme</span>
+                    <code>{theme.source}</code>
+                  </div>
+                  <div className="swatch-row">
+                    {[
+                      theme.background,
+                      theme.surface,
+                      theme.foreground,
+                      theme.accent,
+                      ...theme.ansi.slice(1, 7),
+                    ].map((c, idx) => (
+                      <span key={idx} className="swatch" style={{ background: c }} title={c} />
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {section === 'agents' && (
+              <div className="settings-pane">
+                <div className="settings-pane-head">
+                  <h3>Agents</h3>
+                  <p>Ground-truth lifecycle hooks for Codex, Antigravity, and Claude Code.</p>
+                </div>
+
+                <div className="settings-card">
+                  <div className="setting-item">
+                    <div className="setting-copy">
+                      <strong>Auto-inject status into Ledger</strong>
+                      <small>
+                        Adds live Working / Waiting / Done status on Ledger’s turns
+                      </small>
+                    </div>
+                    <ToggleSwitch
+                      checked={ledgerHookEnabled}
+                      label="Auto-inject status into Ledger"
+                      onChange={onToggleLedgerHook}
+                    />
+                  </div>
+
+                  <div className="setting-item">
+                    <div className="setting-copy">
+                      <strong>Live hook status</strong>
+                      <small>
+                        {hookTrackedCount > 0
+                          ? `${hookTrackedCount} agent${hookTrackedCount === 1 ? '' : 's'} reporting directly via hooks`
+                          : 'Waiting for an agent turn (Codex / Antigravity / Claude)'}
+                      </small>
+                    </div>
+                    <span className={`pill ${hookTrackedCount > 0 ? 'working-soft' : 'subtle'}`}>
+                      {hookTrackedCount > 0 ? `${hookTrackedCount} active` : 'Idle'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="settings-hint">
+                  <span>CLI toggle & inspect:</span>
+                  <code>agent-status</code>
+                  <code>agent-status ledger on|off</code>
+                </div>
+              </div>
+            )}
+
+            {section === 'backend' && (
+              <div className="settings-pane">
+                <div className="settings-pane-head">
+                  <h3>Backend</h3>
+                  <p>Persistent terminal host that keeps shells alive across restarts.</p>
+                </div>
+
+                <div className="settings-card">
+                  <div className="setting-item">
+                    <div className="setting-copy">
+                      <strong>Session provider</strong>
+                      <small>
+                        {isRex
+                          ? 'Local Rex server — syncs with Rex Mac & iOS'
+                          : 'Built-in detached Rust daemon'}
+                      </small>
+                    </div>
+                    <div className="segmented">
+                      <button
+                        type="button"
+                        className={!isRex ? 'active' : ''}
+                        onClick={() =>
+                          onChangeSettings({ ...settings, terminalBackend: 'daemon' })
+                        }
+                      >
+                        Ronin Daemon
+                      </button>
+                      <button
+                        type="button"
+                        className={isRex ? 'active' : ''}
+                        onClick={() => onChangeSettings({ ...settings, terminalBackend: 'rex' })}
+                      >
+                        Rex Server
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="daemon-stats">
+                  <div>
+                    <span>Status</span>
+                    <strong className={daemon.connected ? 'ok-text' : 'warn-text'}>
+                      {daemon.connected ? 'Connected' : 'Disconnected'}
+                    </strong>
+                  </div>
+                  {isRex ? (
+                    <div>
+                      <span>Rex Socket</span>
+                      <code title={daemon.runtimeDir}>{daemon.runtimeDir || '—'}</code>
+                    </div>
+                  ) : (
+                    <div>
+                      <span>Daemon PID</span>
+                      <code>{daemon.pid ?? '—'}</code>
+                    </div>
+                  )}
+                  <div>
+                    <span>Running</span>
+                    <strong>{runningCount}</strong>
+                  </div>
+                </div>
+
+                <div className="daemon-actions">
+                  <button type="button" onClick={onStopAll} disabled={runningCount === 0}>
+                    Stop all terminals
+                  </button>
+                  <button
+                    type="button"
+                    className={isRex ? '' : 'btn-danger'}
+                    onClick={onRestartDaemon}
+                  >
+                    {isRex ? 'Reconnect to Rex' : 'Restart daemon'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>
