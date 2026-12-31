@@ -1322,6 +1322,33 @@ kbd {
   flex-shrink: 0;
 }
 
+.lane-idle-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.lane-idle-pill.hot {
+  background: color-mix(in srgb, var(--ansi-green) 12%, transparent);
+  color: color-mix(in srgb, var(--ansi-green) 82%, var(--fg-soft));
+}
+
+.lane-idle-pill.warm {
+  background: color-mix(in srgb, var(--ansi-yellow) 16%, transparent);
+  color: var(--ansi-yellow);
+}
+
+.lane-idle-pill.cold {
+  background: color-mix(in srgb, var(--ansi-red) 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ansi-red) 42%, transparent);
+  color: var(--ansi-red);
+}
+
 .lane-font-pill {
   min-height: 19px;
   height: 19px;

@@ -1,10 +1,41 @@
 export const TERMINAL_PATHS_MIME = 'application/x-ronin-paths';
 
+const SAFE_UNQUOTED_PATH_RE = /^[A-Za-z0-9_./:@%+=,-]+$/;
+
 export function quoteTerminalPaths(paths: string[]): string {
   if (paths.some((path) => /[\x00-\x1f\x7f]/.test(path))) {
     throw new Error('File paths with control characters cannot be pasted safely.');
   }
-  return paths.map((path) => "'" + path.replace(/'/g, "'\\''") + "'").join(' ') + ' ';
+  return (
+    paths
+      .map((path) =>
+        path.length > 0 && !path.startsWith('-') && SAFE_UNQUOTED_PATH_RE.test(path)
+          ? path
+          : "'" + path.replace(/'/g, "'\\''") + "'",
+      )
+      .join(' ') + ' '
+  );
+}
+
+/**
+ * Convert a Tauri native drag-drop position to CSS viewport coordinates.
+ * Wry emits logical/CSS coordinates on macOS (AppKit points) and Linux (GTK),
+ * and physical client pixels on Windows (Win32 ScreenToClient).
+ */
+export function dragDropClientPoint(
+  position: { x: number; y: number },
+  dpr: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  isWindows: boolean,
+): { x: number; y: number } {
+  const scale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const shouldScale =
+    scale > 1 &&
+    (isWindows || position.x > viewportWidth + 4 || position.y > viewportHeight + 4);
+  return shouldScale
+    ? { x: position.x / scale, y: position.y / scale }
+    : { x: position.x, y: position.y };
 }
 
 type Transfer = Pick<DataTransfer, 'types' | 'getData'>;

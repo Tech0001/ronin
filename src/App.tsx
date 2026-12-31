@@ -27,10 +27,11 @@ import {
   swapCollapsedInColumn,
   toggleCollapseWithGravity,
 } from './lib/terminalLayout';
-import { baseName, matchLaneHookStatus, shortenHome } from './lib/terminalFiles';
+import { baseName, dragDropClientPoint, matchLaneHookStatus, shortenHome } from './lib/terminalFiles';
+import { getCacheFreshness } from './lib/cacheFreshness';
 import { applyThemeToDocument } from './lib/theme';
 import { Icon, RoninMark } from './components/Icon';
-import { OutputHandler, TerminalPane } from './components/TerminalPane';
+import { DropPathsHandler, OutputHandler, TerminalPane } from './components/TerminalPane';
 import { Sidebar } from './components/Sidebar';
 import { FilePreviewModal } from './components/FilePreviewModal';
 import { QuickOpenModal } from './components/QuickOpenModal';
@@ -94,12 +95,18 @@ export function App() {
   const [workspace, setWorkspace] = useState<WorkspaceState>(DEFAULT_WORKSPACE);
   const [theme, setTheme] = useState<ThemePalette>(DEFAULT_THEME);
   const [remotes, setRemotes] = useState<Map<number, RemoteTerminal>>(() => new Map());
+  const remotesRef = useRef(remotes);
+  remotesRef.current = remotes;
   const [daemon, setDaemon] = useState<DaemonStatus>({
     connected: false,
     pid: null,
     runtimeDir: '',
     backend: 'daemon',
   });
+  const connectedRef = useRef(daemon.connected);
+  connectedRef.current = daemon.connected;
+  const [externalDropLaneId, setExternalDropLaneId] = useState<number | null>(null);
+  const externalDropLaneIdRef = useRef<number | null>(null);
   const [reconnectCounter, setReconnectCounter] = useState(0);
   const [maximizedId, setMaximizedId] = useState<number | null>(null);
   const [displayVersions, setDisplayVersions] = useState<Record<number, number>>({});
@@ -150,6 +157,7 @@ export function App() {
   const activeLaneRef = useRef<number | null>(null);
   const terminalFocusedRef = useRef(false);
   const outputHandlersRef = useRef<Map<number, OutputHandler>>(new Map());
+  const dropHandlersRef = useRef<Map<number, DropPathsHandler>>(new Map());
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -242,6 +250,17 @@ export function App() {
     [],
   );
 
+  const registerDrop = useCallback(
+    (id: number, handler: DropPathsHandler | null, expected?: DropPathsHandler) => {
+      if (handler) {
+        dropHandlersRef.current.set(id, handler);
+      } else if (!expected || dropHandlersRef.current.get(id) === expected) {
+        dropHandlersRef.current.delete(id);
+      }
+    },
+    [],
+  );
+
   // Close columns popover on outside click or Escape
   useEffect(() => {
     if (!colsOpen) return;
@@ -276,7 +295,39 @@ export function App() {
 
     void (async () => {
       try {
-        const [uState, uOutput, uConn, uTheme, uAgentStatus] = await Promise.all([
+        const setHoveredDropLane = (nextId: number | null) => {
+          if (externalDropLaneIdRef.current !== nextId) {
+            externalDropLaneIdRef.current = nextId;
+            setExternalDropLaneId(nextId);
+          }
+        };
+
+        const hitTestDropLane = (position: { x: number; y: number }): number | null => {
+          if (!connectedRef.current) return null;
+          const pt = dragDropClientPoint(
+            position,
+            window.devicePixelRatio || 1,
+            window.innerWidth,
+            window.innerHeight,
+            /Win/i.test(navigator.platform),
+          );
+          const els = document.elementsFromPoint(pt.x, pt.y);
+          for (const el of els) {
+            if (el.closest('.modal-backdrop, .preview-modal')) return null;
+            const card = el.closest<HTMLElement>('.lane-card[data-lane-id]');
+            if (card) {
+              if (card.classList.contains('collapsed')) return null;
+              const id = Number(card.dataset.laneId);
+              if (Number.isFinite(id) && remotesRef.current.get(id)?.running) {
+                return id;
+              }
+              return null;
+            }
+          }
+          return null;
+        };
+
+        const [uState, uOutput, uConn, uTheme, uAgentStatus, uFileDrop] = await Promise.all([
           api.onDaemonState((terminals) => {
             if (disposed) return;
             mergeRemotes(terminals);
@@ -303,6 +354,22 @@ export function App() {
           api.onAgentStatus((statuses) => {
             if (!disposed) setHookStatuses(statuses);
           }),
+          api
+            .onFileDrop((event) => {
+              if (disposed) return;
+              if (event.type === 'leave') {
+                setHoveredDropLane(null);
+              } else if (event.type === 'enter' || event.type === 'over') {
+                setHoveredDropLane(hitTestDropLane(event.position));
+              } else if (event.type === 'drop') {
+                const targetId = hitTestDropLane(event.position);
+                setHoveredDropLane(null);
+                if (targetId !== null && event.paths.length > 0) {
+                  dropHandlersRef.current.get(targetId)?.(event.paths);
+                }
+              }
+            })
+            .catch(() => () => {}),
         ]);
         if (disposed) {
           uState();
@@ -310,9 +377,10 @@ export function App() {
           uConn();
           uTheme();
           uAgentStatus();
+          uFileDrop();
           return;
         }
-        unlisteners.push(uState, uOutput, uConn, uTheme, uAgentStatus);
+        unlisteners.push(uState, uOutput, uConn, uTheme, uAgentStatus, uFileDrop);
 
         void api.agentStatusList().then((s) => !disposed && setHookStatuses(s)).catch(() => {});
         void api.getLedgerHook().then((v) => !disposed && setLedgerHookEnabled(v)).catch(() => {});
@@ -1274,6 +1342,28 @@ export function App() {
     return () => clearInterval(timer);
   }, []);
 
+  // Single shared 30s clock for idle cache-freshness pills; stops completely when no pane is idle/done.
+  const hasDoneHook = useMemo(
+    () => hookStatuses.some((s) => s.state === 'done'),
+    [hookStatuses],
+  );
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    if (!hasDoneHook) return;
+    const tick = () => {
+      if (document.visibilityState === 'visible') {
+        setNowSec(Math.floor(Date.now() / 1000));
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 30_000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [hasDoneHook]);
+
   // Reconcile hook state transitions into Ready attention badges:
   // working/waiting -> done (while unfocused) marks Ready; entering working clears stale Ready.
   useEffect(() => {
@@ -1829,6 +1919,7 @@ export function App() {
               const isWorking = hook
                 ? hook.state === 'working'
                 : isRunning && workingIds.has(lane.processId) && !needsAttention;
+              const cacheAge = getCacheFreshness(hook, nowSec);
               const effectiveFontSize = lane.fontSize ?? workspace.settings.fontSize;
               const git = laneGit.get(lane.processId);
               const branchLabel = git?.branch
@@ -1922,6 +2013,14 @@ export function App() {
                         {hook?.detail ? `Working · ${hook.detail}` : 'Working'}
                       </span>
                     )}
+                    {cacheAge && (
+                      <span
+                        className={`lane-idle-pill ${cacheAge.tier}`}
+                        title={cacheAge.title}
+                      >
+                        {cacheAge.label}
+                      </span>
+                    )}
                     {lane.fontSize !== undefined && (
                       <button
                         className="lane-font-pill"
@@ -2012,6 +2111,7 @@ export function App() {
                     remote={remote}
                     connected={daemon.connected}
                     collapsed={isCollapsed}
+                    externalDragOver={externalDropLaneId === lane.processId}
                     hookTracked={Boolean(hook)}
                     fontSize={effectiveFontSize}
                     defaultFontSize={workspace.settings.fontSize}
@@ -2022,6 +2122,7 @@ export function App() {
                     reconnectCounter={reconnectCounter}
                     searchTrigger={searchTriggers[lane.processId] ?? 0}
                     registerOutput={registerOutput}
+                    registerDrop={registerDrop}
                     onOpenLink={handleOpenLink}
                     onRefreshDisplay={handleRefreshDisplay}
                     onFocusChange={handleTerminalFocusChange}

@@ -194,3 +194,8 @@ export interface PreviewRequest {
   column?: number;
   sourceLaneId?: number;
 }
+
+export type ClipboardPayload =
+  | { kind: 'text'; text: string }
+  | { kind: 'files'; paths: string[] }
+  | { kind: 'empty' };

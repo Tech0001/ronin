@@ -12,9 +12,10 @@ use crate::agent_status::{
 use crate::daemon_client::DaemonClient;
 use crate::rex_client::RexClient;
 use crate::files::{
-    clipboard_read, clipboard_write, list_directory, live_process_cwd, open_external,
-    quick_open_files, read_file_preview, read_git_branch, search_workspace, write_text_file,
-    DirEntryItem, FilePreviewResult, LaneGitInfo, QuickFileItem, SearchResponse,
+    clipboard_read, clipboard_read_payload, clipboard_write, list_directory, live_process_cwd,
+    open_external, quick_open_files, read_file_preview, read_git_branch, search_workspace,
+    write_text_file, ClipboardPayload, DirEntryItem, FilePreviewResult, LaneGitInfo, QuickFileItem,
+    SearchResponse,
 };
 use crate::state::{load_state, save_state, WindowGeometry, WorkspaceState};
 use crate::theme::{load_theme, watch_omarchy_theme, ThemePalette};
@@ -598,6 +599,13 @@ async fn sys_clipboard_read() -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn sys_clipboard_read_payload() -> Result<ClipboardPayload, String> {
+    tokio::task::spawn_blocking(clipboard_read_payload)
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
 async fn sys_clipboard_write(text: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || clipboard_write(&text))
         .await
@@ -717,6 +725,7 @@ pub fn run() {
             fs_open_external,
             fs_is_dir,
             sys_clipboard_read,
+            sys_clipboard_read_payload,
             sys_clipboard_write,
         ])
         .run(tauri::generate_context!())

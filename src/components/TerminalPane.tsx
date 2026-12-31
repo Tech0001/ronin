@@ -27,6 +27,10 @@ export type OutputHandler = (event: {
   data: string;
 }) => void;
 
+export type DropPathsHandler = (paths: string[]) => void;
+
+const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
+
 interface RenderItem {
   type: 'replay' | 'output';
   data: string;
@@ -41,6 +45,7 @@ export const TerminalPane = React.memo(function TerminalPane({
   remote,
   connected,
   collapsed,
+  externalDragOver,
   hookTracked,
   fontSize,
   defaultFontSize,
@@ -51,6 +56,7 @@ export const TerminalPane = React.memo(function TerminalPane({
   reconnectCounter,
   searchTrigger,
   registerOutput,
+  registerDrop,
   onOpenLink,
   onRefreshDisplay,
   onFocusChange,
@@ -63,6 +69,7 @@ export const TerminalPane = React.memo(function TerminalPane({
   remote?: RemoteTerminal;
   connected: boolean;
   collapsed?: boolean;
+  externalDragOver?: boolean;
   hookTracked?: boolean;
   fontSize: number;
   defaultFontSize: number;
@@ -73,6 +80,7 @@ export const TerminalPane = React.memo(function TerminalPane({
   reconnectCounter: number;
   searchTrigger: number;
   registerOutput: (id: number, handler: OutputHandler | null, expected?: OutputHandler) => void;
+  registerDrop?: (id: number, handler: DropPathsHandler | null, expected?: DropPathsHandler) => void;
   onOpenLink: (target: string, laneId: number, mode: 'preview' | 'external') => void;
   onRefreshDisplay: (laneId: number) => void;
   onFocusChange: (laneId: number, focused: boolean) => void;
@@ -185,12 +193,41 @@ export const TerminalPane = React.memo(function TerminalPane({
     void api.terminalCopy(lane.processId, sel, cwdRef.current).catch(() => {});
   };
 
+  const pasteBusyRef = useRef(false);
+  const lastPasteAtRef = useRef(0);
+
+  const pastePaths = (paths: string[]) => {
+    if (!liveRef.current || !paths.length || !terminalRef.current) return;
+    try {
+      const quoted = quoteTerminalPaths(paths);
+      terminalRef.current.focus();
+      terminalRef.current.paste(quoted);
+    } catch {
+      /* control chars rejected */
+    }
+  };
+
   const requestPaste = async () => {
     if (!liveRef.current) return;
-    const text = await api.clipboardRead().catch(() => '');
-    if (text && terminalRef.current) {
-      terminalRef.current.paste(text);
-      terminalRef.current.focus();
+    const now = Date.now();
+    if (pasteBusyRef.current || now - lastPasteAtRef.current < 80) return;
+    pasteBusyRef.current = true;
+    lastPasteAtRef.current = now;
+    try {
+      const payload = await api.clipboardReadPayload().catch(async () => {
+        const text = await api.clipboardRead().catch(() => '');
+        return text ? ({ kind: 'text', text } as const) : ({ kind: 'empty' } as const);
+      });
+      if (!liveRef.current || !terminalRef.current) return;
+      if (payload.kind === 'files' && payload.paths.length > 0) {
+        pastePaths(payload.paths);
+      } else if (payload.kind === 'text' && payload.text) {
+        terminalRef.current.paste(payload.text);
+        terminalRef.current.focus();
+      }
+    } finally {
+      pasteBusyRef.current = false;
+      lastPasteAtRef.current = Date.now();
     }
   };
 
@@ -568,6 +605,38 @@ export const TerminalPane = React.memo(function TerminalPane({
     };
     host.addEventListener('wheel', onWheel, { passive: false });
 
+    const onPaste = (e: ClipboardEvent) => {
+      if (!liveRef.current) return;
+      // On macOS, AppKit's Edit -> Paste (Cmd+V) menu fires a DOM paste event directly
+      // without keydown, and Finder file copies put only the bare filename in text/plain.
+      // Route macOS pastes (and any image/file or non-text pastes on Linux/Windows) through
+      // the native clipboard reader so images, Finder files, and text all paste cleanly,
+      // while leaving Linux middle-click primary-selection plain-text pastes untouched.
+      const dt = e.clipboardData;
+      const hasFileOrImage = Boolean(
+        dt &&
+          (dt.files.length > 0 ||
+            Array.from(dt.items).some(
+              (item) =>
+                item.kind === 'file' ||
+                item.type.startsWith('image/') ||
+                item.type === 'text/uri-list',
+            )),
+      );
+      const plainText = dt?.getData('text/plain') ?? '';
+      if (IS_MAC || hasFileOrImage || !plainText) {
+        e.preventDefault();
+        e.stopPropagation();
+        void requestPaste();
+      }
+    };
+    host.addEventListener('paste', onPaste, true);
+
+    const dropHandler: DropPathsHandler = (paths) => {
+      pastePaths(paths);
+    };
+    registerDrop?.(lane.processId, dropHandler);
+
     requestAnimationFrame(() => {
       if (!disposed && host.clientWidth > 0 && host.clientHeight > 0) {
         fitAddon.fit();
@@ -586,9 +655,11 @@ export const TerminalPane = React.memo(function TerminalPane({
       if (settleTimer) clearTimeout(settleTimer);
       setWorking(false);
       registerOutput(lane.processId, null, outputHandler);
+      registerDrop?.(lane.processId, null, dropHandler);
       clearTimeout(resizeTimer);
       observer.disconnect();
       host.removeEventListener('wheel', onWheel);
+      host.removeEventListener('paste', onPaste, true);
       searchResSub.dispose();
       bellSub.dispose();
       osc52Sub.dispose();
@@ -677,7 +748,7 @@ export const TerminalPane = React.memo(function TerminalPane({
 
   return (
     <>
-      <div className={`terminal-wrap${dragOver ? ' drag-over' : ''}`}>
+      <div className={`terminal-wrap${dragOver || externalDragOver ? ' drag-over' : ''}`}>
         {searchOpen && (
           <div className="term-search-bar" onKeyDown={(e) => e.stopPropagation()}>
             <Icon name="search" size={12} />
@@ -776,13 +847,7 @@ export const TerminalPane = React.memo(function TerminalPane({
             if (!liveRef.current) return;
             const paths = terminalDropPaths(e.dataTransfer);
             if (paths.length) {
-              try {
-                const quoted = quoteTerminalPaths(paths);
-                terminalRef.current?.focus();
-                terminalRef.current?.paste(quoted);
-              } catch {
-                /* control chars rejected */
-              }
+              pastePaths(paths);
             }
           }}
         />
@@ -806,7 +871,7 @@ export const TerminalPane = React.memo(function TerminalPane({
               }}
             >
               <span>Copy</span>
-              <kbd>Ctrl+Shift+C</kbd>
+              <kbd>{IS_MAC ? '⌘C' : 'Ctrl+Shift+C'}</kbd>
             </button>
             <button
               role="menuitem"
@@ -817,7 +882,7 @@ export const TerminalPane = React.memo(function TerminalPane({
               }}
             >
               <span>Paste</span>
-              <kbd>Ctrl+Shift+V</kbd>
+              <kbd>{IS_MAC ? '⌘V' : 'Ctrl+Shift+V'}</kbd>
             </button>
             <button
               role="menuitem"
@@ -839,7 +904,7 @@ export const TerminalPane = React.memo(function TerminalPane({
               }}
             >
               <span>Zoom in</span>
-              <kbd>Ctrl+=</kbd>
+              <kbd>{IS_MAC ? '⌘=' : 'Ctrl+='}</kbd>
             </button>
             <button
               role="menuitem"
@@ -850,7 +915,7 @@ export const TerminalPane = React.memo(function TerminalPane({
               }}
             >
               <span>Zoom out</span>
-              <kbd>Ctrl+-</kbd>
+              <kbd>{IS_MAC ? '⌘-' : 'Ctrl+-'}</kbd>
             </button>
             {lane.fontSize !== undefined && (
               <button
@@ -862,7 +927,7 @@ export const TerminalPane = React.memo(function TerminalPane({
                 }}
               >
                 <span>Reset zoom ({defaultFontSize}px)</span>
-                <kbd>Ctrl+0</kbd>
+                <kbd>{IS_MAC ? '⌘0' : 'Ctrl+0'}</kbd>
               </button>
             )}
             <div className="context-sep" />

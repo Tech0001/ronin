@@ -13,6 +13,7 @@ import {
 } from './terminalLayout';
 import { terminalLinkMode, terminalLinks } from './terminalLinks';
 import {
+  dragDropClientPoint,
   matchLaneHookStatus,
   quoteTerminalPaths,
   shortenHome,
@@ -20,6 +21,7 @@ import {
   TERMINAL_PATHS_MIME,
 } from './terminalFiles';
 import { decodeOsc52Clipboard, terminalShortcut } from './terminalShortcuts';
+import { formatIdleAge, getCacheFreshness } from './cacheFreshness';
 import { renderMarkdownDocument, tokenizeCodeLine } from './highlight';
 
 function mockBuffer(rows: { text: string; wrapped?: boolean }[], cols: number): IBuffer {
@@ -268,9 +270,54 @@ describe('terminalLinks', () => {
 });
 
 describe('terminalFiles & shortcuts', () => {
-  it('quotes shell paths safely and rejects control chars', () => {
+  it('quotes shell paths safely, leaves clean paths unquoted, and rejects control chars', () => {
+    expect(quoteTerminalPaths(['/tmp/ronin-clipboard/paste-1.png'])).toBe(
+      '/tmp/ronin-clipboard/paste-1.png ',
+    );
     expect(quoteTerminalPaths(["/tmp/it's ok.txt"])).toBe("'/tmp/it'\\''s ok.txt' ");
+    expect(quoteTerminalPaths(['/Users/pc/Desktop/Screenshot 2026.png'])).toBe(
+      "'/Users/pc/Desktop/Screenshot 2026.png' ",
+    );
     expect(() => quoteTerminalPaths(['/tmp/bad\nfile'])).toThrow();
+  });
+
+  it('converts native Tauri drag-drop coordinates accurately across macOS, Linux, and Windows', () => {
+    // macOS Retina (dpr=2): Wry reports AppKit points (already logical CSS pixels).
+    expect(dragDropClientPoint({ x: 640, y: 420 }, 2, 1440, 900, false)).toEqual({
+      x: 640,
+      y: 420,
+    });
+    // Windows HiDPI (dpr=1.5): Wry reports Win32 physical pixels and must divide by dpr.
+    expect(dragDropClientPoint({ x: 900, y: 600 }, 1.5, 1280, 720, true)).toEqual({
+      x: 600,
+      y: 400,
+    });
+    // Physical fallback if a non-Windows runtime ever emits out-of-viewport physical coordinates.
+    expect(dragDropClientPoint({ x: 2000, y: 1200 }, 2, 1440, 900, false)).toEqual({
+      x: 1000,
+      y: 600,
+    });
+  });
+
+  it('maps macOS Cmd+V/Cmd+C to clipboard actions while passing Ctrl+V through to the PTY', () => {
+    expect(
+      terminalShortcut(
+        { key: 'v', shiftKey: false, ctrlKey: false, metaKey: true, altKey: false },
+        true,
+      ),
+    ).toBe('paste');
+    expect(
+      terminalShortcut(
+        { key: 'c', shiftKey: false, ctrlKey: false, metaKey: true, altKey: false },
+        true,
+      ),
+    ).toBe('copy');
+    expect(
+      terminalShortcut(
+        { key: 'v', shiftKey: false, ctrlKey: true, metaKey: false, altKey: false },
+        true,
+      ),
+    ).toBeNull();
   });
 
   it('reads dropped paths from custom MIME or uri-list', () => {
@@ -400,5 +447,51 @@ describe('terminalFiles & shortcuts', () => {
       'Regular paragraph',
     ].join('\n');
     expect(renderMarkdownDocument(sample, () => {})).toBeTruthy();
+  });
+
+  it('formats idle age and classifies per-tool cache warmth', () => {
+    expect(formatIdleAge(25)).toBe('<1m');
+    expect(formatIdleAge(14 * 60)).toBe('14m');
+    expect(formatIdleAge(62 * 60)).toBe('1h');
+    expect(formatIdleAge(85 * 60)).toBe('1h25m');
+    expect(formatIdleAge(7 * 3600 + 20 * 60)).toBe('7h');
+    expect(formatIdleAge(26 * 3600)).toBe('1d');
+
+    const base = {
+      agent: 'Vega',
+      tool: 'claude',
+      state: 'done' as const,
+      event: 'Stop',
+      detail: '',
+      pid: 123,
+      pidStart: '1',
+      cwd: '/tmp/agent-Vega',
+      sessionId: 's1',
+      updatedAt: 10_000,
+      stateSince: 10_000,
+    };
+
+    // Only done panes show an idle timer (off/working/waiting/fresh-idle return null)
+    expect(getCacheFreshness(undefined, 11_000)).toBeNull();
+    expect(getCacheFreshness({ ...base, state: 'working' }, 11_000)).toBeNull();
+    expect(getCacheFreshness({ ...base, state: 'waiting' }, 11_000)).toBeNull();
+    expect(getCacheFreshness({ ...base, state: 'idle' }, 11_000)).toBeNull();
+
+    // Claude: <45m hot, 45-59m warm, >=60m cold
+    expect(getCacheFreshness(base, 10_000 + 20 * 60)?.tier).toBe('hot');
+    expect(getCacheFreshness(base, 10_000 + 50 * 60)?.tier).toBe('warm');
+    expect(getCacheFreshness(base, 10_000 + 61 * 60)?.tier).toBe('cold');
+
+    // Codex: <60m hot, 1-6h warm, >=6h cold
+    const codex = { ...base, tool: 'codex' };
+    expect(getCacheFreshness(codex, 10_000 + 40 * 60)?.tier).toBe('hot');
+    expect(getCacheFreshness(codex, 10_000 + 2 * 3600)?.tier).toBe('warm');
+    expect(getCacheFreshness(codex, 10_000 + 6 * 3600)?.tier).toBe('cold');
+
+    // agy: <45m hot, 45m-2h warm, >=2h cold
+    const agy = { ...base, tool: 'agy' };
+    expect(getCacheFreshness(agy, 10_000 + 30 * 60)?.tier).toBe('hot');
+    expect(getCacheFreshness(agy, 10_000 + 90 * 60)?.tier).toBe('warm');
+    expect(getCacheFreshness(agy, 10_000 + 125 * 60)?.tier).toBe('cold');
   });
 });

@@ -1,9 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWebview, type DragDropEvent } from '@tauri-apps/api/webview';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import type {
   AgentHookStatus,
   BootstrapPayload,
+  ClipboardPayload,
   DaemonStatus,
   DirEntryItem,
   FilePreviewResult,
@@ -77,6 +79,7 @@ export const api = {
   isDir: (path: string) => invoke<boolean>('fs_is_dir', { path }),
 
   clipboardRead: () => invoke<string>('sys_clipboard_read'),
+  clipboardReadPayload: () => invoke<ClipboardPayload>('sys_clipboard_read_payload'),
   clipboardWrite: (text: string) => invoke<void>('sys_clipboard_write', { text }),
 
   pickFolder: async (defaultPath?: string): Promise<string | null> => {
@@ -103,4 +106,6 @@ export const api = {
     listen<ThemePalette>('theme:changed', (e) => cb(e.payload)),
   onAgentStatus: (cb: (statuses: AgentHookStatus[]) => void): Promise<UnlistenFn> =>
     listen<AgentHookStatus[]>('agent:status', (e) => cb(e.payload)),
+  onFileDrop: (cb: (event: DragDropEvent) => void): Promise<UnlistenFn> =>
+    getCurrentWebview().onDragDropEvent((e) => cb(e.payload)),
 };

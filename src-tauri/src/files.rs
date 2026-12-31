@@ -1000,6 +1000,136 @@ pub fn open_external(
     }
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ClipboardPayload {
+    Text { text: String },
+    Files { paths: Vec<String> },
+    Empty,
+}
+
+static CLIPBOARD_IMAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn clipboard_image_dir() -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join("ronin-clipboard");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating clipboard temp dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+fn prune_old_clipboard_images(dir: &Path) {
+    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(24 * 60 * 60));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("paste-") {
+            continue;
+        }
+        if let (Some(cutoff), Ok(meta)) = (cutoff, entry.metadata()) {
+            if let Ok(modified) = meta.modified() {
+                if modified < cutoff {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+fn clipboard_image_output_path(ext: &str) -> Result<PathBuf, String> {
+    let dir = clipboard_image_dir()?;
+    prune_old_clipboard_images(&dir);
+    let safe_ext: String = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let ext = if safe_ext.is_empty() { "png" } else { &safe_ext };
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = CLIPBOARD_IMAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(dir.join(format!("paste-{ms}-{}-{seq}.{ext}", std::process::id())))
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_file_uri_list(raw: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rest = if let Some(r) = trimmed.strip_prefix("file://localhost") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("file://") {
+            r
+        } else {
+            continue;
+        };
+        if !rest.starts_with('/') {
+            continue;
+        }
+        let mut decoded = percent_decode_utf8(rest);
+        // Normalize Windows file:///C:/foo -> C:/foo
+        if decoded.len() >= 3
+            && decoded.as_bytes()[0] == b'/'
+            && decoded.as_bytes()[1].is_ascii_alphabetic()
+            && decoded.as_bytes()[2] == b':'
+        {
+            decoded.remove(0);
+        }
+        if !decoded.is_empty()
+            && !decoded.bytes().any(|b| b < 0x20 || b == 0x7f)
+            && !paths.contains(&decoded)
+        {
+            paths.push(decoded);
+        }
+    }
+    paths
+}
+
 pub fn clipboard_read() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
@@ -1043,6 +1173,316 @@ pub fn clipboard_read() -> Result<String, String> {
             }
         }
         Ok(String::new())
+    }
+}
+
+fn clipboard_text_fallback() -> Result<ClipboardPayload, String> {
+    let text = clipboard_read()?;
+    if text.is_empty() {
+        Ok(ClipboardPayload::Empty)
+    } else {
+        Ok(ClipboardPayload::Text { text })
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_CLIPBOARD_JXA: &str = r#"
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+
+function isObj(v) {
+  if (v === null || v === undefined) return false;
+  if (typeof v.isNil === 'function') return !v.isNil();
+  return true;
+}
+
+function run() {
+  const envOut = $.NSProcessInfo.processInfo.environment.objectForKey($('RONIN_CLIP_OUT'));
+  const outPath = isObj(envOut) ? ObjC.unwrap(envOut) : '';
+  const pb = $.NSPasteboard.generalPasteboard;
+
+  // 1. Copied files (e.g. Cmd+C on an image or file in Finder).
+  // Checked before plain text because Finder also writes only the bare filename as plain text.
+  const paths = [];
+  const items = pb.pasteboardItems;
+  if (isObj(items)) {
+    const count = items.count;
+    for (let i = 0; i < count; i++) {
+      const item = items.objectAtIndex(i);
+      const urlStr = item.stringForType($('public.file-url'));
+      if (isObj(urlStr)) {
+        const nsUrl = $.NSURL.URLWithString(urlStr);
+        const fileUrl = isObj(nsUrl) ? nsUrl.filePathURL : null;
+        const p = isObj(fileUrl) ? fileUrl.path : null;
+        if (isObj(p)) {
+          const s = ObjC.unwrap(p);
+          if (typeof s === 'string' && s.length > 0 && paths.indexOf(s) === -1) {
+            paths.push(s);
+          }
+        }
+      }
+    }
+  }
+  if (paths.length === 0) {
+    const legacy = pb.propertyListForType($('NSFilenamesPboardType'));
+    if (isObj(legacy)) {
+      const unwrapped = ObjC.unwrap(legacy);
+      if (Array.isArray(unwrapped)) {
+        for (let i = 0; i < unwrapped.length; i++) {
+          const s = ObjC.unwrap(unwrapped[i]);
+          if (typeof s === 'string' && s.length > 0 && paths.indexOf(s) === -1) {
+            paths.push(s);
+          }
+        }
+      }
+    }
+  }
+  if (paths.length > 0) {
+    return JSON.stringify({ kind: 'files', paths: paths });
+  }
+
+  // 2. Plain text (normal copy in editor, browser, terminal, etc.).
+  const str = pb.stringForType($('public.utf8-plain-text'));
+  if (isObj(str)) {
+    const text = ObjC.unwrap(str);
+    if (typeof text === 'string' && text.length > 0) {
+      return JSON.stringify({ kind: 'text', text: text });
+    }
+  }
+
+  // 3. Clipboard image (screenshots, Copy Image from browser/Preview/Slack/etc.).
+  if (outPath) {
+    let pngData = pb.dataForType($('public.png'));
+    if (!isObj(pngData)) {
+      let rep = null;
+      const tiff = pb.dataForType($('public.tiff'));
+      if (isObj(tiff)) {
+        rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+      }
+      if (!isObj(rep)) {
+        const img = $.NSImage.alloc.initWithPasteboard(pb);
+        if (isObj(img)) {
+          const imgTiff = img.TIFFRepresentation;
+          if (isObj(imgTiff)) {
+            rep = $.NSBitmapImageRep.imageRepWithData(imgTiff);
+          }
+        }
+      }
+      if (isObj(rep)) {
+        // NSBitmapImageFileTypePNG == 4
+        pngData = rep.representationUsingTypeProperties(4, $({}));
+      }
+    }
+    if (isObj(pngData) && pngData.length > 0) {
+      if (pngData.writeToFileAtomically($(outPath), true)) {
+        return JSON.stringify({ kind: 'files', paths: [outPath] });
+      }
+    }
+  }
+
+  return JSON.stringify({ kind: 'empty' });
+}
+"#;
+
+#[cfg(windows)]
+const WINDOWS_CLIPBOARD_PS: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+  $list = @([System.Windows.Forms.Clipboard]::GetFileDropList() | Where-Object { $_ })
+  if ($list.Count -gt 0) {
+    [Console]::Out.Write((@{ kind = 'files'; paths = $list } | ConvertTo-Json -Compress))
+    exit 0
+  }
+}
+if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+  $text = [System.Windows.Forms.Clipboard]::GetText()
+  if ($text.Length -gt 0) {
+    [Console]::Out.Write((@{ kind = 'text'; text = $text } | ConvertTo-Json -Compress))
+    exit 0
+  }
+}
+if ($env:RONIN_CLIP_OUT -and [System.Windows.Forms.Clipboard]::ContainsImage()) {
+  $img = [System.Windows.Forms.Clipboard]::GetImage()
+  if ($null -ne $img) {
+    try {
+      $img.Save($env:RONIN_CLIP_OUT, [System.Drawing.Imaging.ImageFormat]::Png)
+      [Console]::Out.Write((@{ kind = 'files'; paths = @($env:RONIN_CLIP_OUT) } | ConvertTo-Json -Compress))
+      exit 0
+    } finally {
+      $img.Dispose()
+    }
+  }
+}
+[Console]::Out.Write('{"kind":"empty"}')
+"#;
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn pick_linux_image_mime<'a>(types: &[&'a str]) -> Option<(&'a str, &'static str)> {
+    const PREFERRED: [(&str, &str); 5] = [
+        ("image/png", "png"),
+        ("image/jpeg", "jpg"),
+        ("image/webp", "webp"),
+        ("image/gif", "gif"),
+        ("image/bmp", "bmp"),
+    ];
+    for (mime, ext) in PREFERRED {
+        if types.iter().any(|t| t.eq_ignore_ascii_case(mime)) {
+            return Some((mime, ext));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn has_linux_text_mime(types: &[&str]) -> bool {
+    types.iter().any(|t| {
+        let lower = t.to_ascii_lowercase();
+        lower == "text/plain"
+            || lower.starts_with("text/plain;")
+            || lower == "utf8_string"
+            || lower == "string"
+    })
+}
+
+pub fn clipboard_read_payload() -> Result<ClipboardPayload, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out_path = clipboard_image_output_path("png").ok();
+        let mut cmd = Command::new("osascript");
+        cmd.args(["-l", "JavaScript", "-e", MACOS_CLIPBOARD_JXA]);
+        if let Some(ref p) = out_path {
+            cmd.env("RONIN_CLIP_OUT", p);
+        }
+        if let Ok(output) = cmd.output() {
+            if output.status.success() {
+                let raw = String::from_utf8_lossy(&output.stdout);
+                if let Ok(payload) = serde_json::from_str::<ClipboardPayload>(raw.trim()) {
+                    return Ok(payload);
+                }
+            }
+        }
+        return clipboard_text_fallback();
+    }
+    #[cfg(windows)]
+    {
+        let out_path = clipboard_image_output_path("png").ok();
+        let mut cmd = Command::new("powershell");
+        configure_subprocess(&mut cmd);
+        cmd.args(["-NoProfile", "-STA", "-Command", WINDOWS_CLIPBOARD_PS]);
+        if let Some(ref p) = out_path {
+            cmd.env("RONIN_CLIP_OUT", p);
+        }
+        if let Ok(output) = cmd.output() {
+            if output.status.success() {
+                let raw = String::from_utf8_lossy(&output.stdout);
+                if let Ok(payload) = serde_json::from_str::<ClipboardPayload>(raw.trim()) {
+                    return Ok(payload);
+                }
+            }
+        }
+        return clipboard_text_fallback();
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        // Wayland (wl-paste)
+        if let Ok(types_out) = Command::new("wl-paste").args(["--list-types"]).output() {
+            if types_out.status.success() {
+                let listed = String::from_utf8_lossy(&types_out.stdout);
+                let types: Vec<&str> = listed.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+                if types.iter().any(|t| t.eq_ignore_ascii_case("text/uri-list")) {
+                    if let Ok(out) = Command::new("wl-paste")
+                        .args(["--type", "text/uri-list"])
+                        .output()
+                    {
+                        if out.status.success() {
+                            let paths = parse_file_uri_list(&String::from_utf8_lossy(&out.stdout));
+                            if !paths.is_empty() {
+                                return Ok(ClipboardPayload::Files { paths });
+                            }
+                        }
+                    }
+                }
+                if has_linux_text_mime(&types) {
+                    if let Ok(out) = Command::new("wl-paste").args(["--no-newline"]).output() {
+                        if out.status.success() {
+                            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                            if !text.is_empty() {
+                                return Ok(ClipboardPayload::Text { text });
+                            }
+                        }
+                    }
+                }
+                if let Some((mime, ext)) = pick_linux_image_mime(&types) {
+                    if let Ok(out) = Command::new("wl-paste").args(["--type", mime]).output() {
+                        if out.status.success() && !out.stdout.is_empty() {
+                            let path = clipboard_image_output_path(ext)?;
+                            fs::write(&path, &out.stdout)
+                                .map_err(|e| format!("Failed saving clipboard image: {e}"))?;
+                            return Ok(ClipboardPayload::Files {
+                                paths: vec![path.to_string_lossy().into_owned()],
+                            });
+                        }
+                    }
+                }
+                return Ok(ClipboardPayload::Empty);
+            }
+        }
+
+        // X11 fallback (xclip)
+        if let Ok(targets_out) = Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
+            .output()
+        {
+            if targets_out.status.success() {
+                let listed = String::from_utf8_lossy(&targets_out.stdout);
+                let types: Vec<&str> = listed.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+                if types.iter().any(|t| t.eq_ignore_ascii_case("text/uri-list")) {
+                    if let Ok(out) = Command::new("xclip")
+                        .args(["-selection", "clipboard", "-t", "text/uri-list", "-o"])
+                        .output()
+                    {
+                        if out.status.success() {
+                            let paths = parse_file_uri_list(&String::from_utf8_lossy(&out.stdout));
+                            if !paths.is_empty() {
+                                return Ok(ClipboardPayload::Files { paths });
+                            }
+                        }
+                    }
+                }
+                if has_linux_text_mime(&types) {
+                    if let Ok(out) = Command::new("xclip")
+                        .args(["-selection", "clipboard", "-o"])
+                        .output()
+                    {
+                        if out.status.success() {
+                            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                            if !text.is_empty() {
+                                return Ok(ClipboardPayload::Text { text });
+                            }
+                        }
+                    }
+                }
+                if let Some((mime, ext)) = pick_linux_image_mime(&types) {
+                    if let Ok(out) = Command::new("xclip")
+                        .args(["-selection", "clipboard", "-t", mime, "-o"])
+                        .output()
+                    {
+                        if out.status.success() && !out.stdout.is_empty() {
+                            let path = clipboard_image_output_path(ext)?;
+                            fs::write(&path, &out.stdout)
+                                .map_err(|e| format!("Failed saving clipboard image: {e}"))?;
+                            return Ok(ClipboardPayload::Files {
+                                paths: vec![path.to_string_lossy().into_owned()],
+                            });
+                        }
+                    }
+                }
+                return Ok(ClipboardPayload::Empty);
+            }
+        }
+
+        clipboard_text_fallback()
     }
 }
 
@@ -1178,5 +1618,37 @@ mod tests {
             Some(("abcdef1".into(), "my-wt".into()))
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_file_uri_lists_with_spaces_and_unicode() {
+        let raw = "# comment\nfile:///Users/pc/Desktop/Screenshot%202026%E2%80%AFPM.png\nfile://localhost/tmp/a.png\nfile:///C:/Users/pc/img.png\nhttps://example.com/ignored.png\n";
+        assert_eq!(
+            parse_file_uri_list(raw),
+            vec![
+                "/Users/pc/Desktop/Screenshot 2026\u{202f}PM.png",
+                "/tmp/a.png",
+                "C:/Users/pc/img.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn generates_unique_safe_clipboard_image_paths_and_roundtrips_payload() {
+        let p1 = clipboard_image_output_path("png").unwrap();
+        let p2 = clipboard_image_output_path("png").unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("png"));
+        assert!(!p1.to_string_lossy().contains('\n'));
+
+        let payload = ClipboardPayload::Files {
+            paths: vec![p1.to_string_lossy().into_owned()],
+        };
+        let json = serde_json::to_string(&payload).unwrap();
+        let back: ClipboardPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, payload);
+
+        let empty: ClipboardPayload = serde_json::from_str(r#"{"kind":"empty"}"#).unwrap();
+        assert_eq!(empty, ClipboardPayload::Empty);
     }
 }
